@@ -306,7 +306,8 @@ export function mountGraph(container, data, { onSelect }) {
   controls.addEventListener("start", () => { controls.autoRotate = false; });
   const composer = new EffectComposer(renderer);
   composer.addPass(new RenderPass(scene, camera));
-  composer.addPass(new UnrealBloomPass(new THREE.Vector2(800, 600), 0.85, 0.5, 0.2));
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(800, 600), 0.85, 0.5, 0.2);
+  composer.addPass(bloomPass);
   composer.addPass(new OutputPass());
 
   const glow = glowTexture();
@@ -420,18 +421,31 @@ export function mountGraph(container, data, { onSelect }) {
       scene.add(link.sprite);
     }
   }
+  // Each flow link carries three comets (head + fading tail) moving in the direction knowledge moved.
+  // The points keep a constant pixel size: the camera fits hundreds of world units, so a world-sized
+  // point would shrink below a pixel on typical graphs.
+  const TAIL = [0, 0.018, 0.036];
+  const TAIL_GAIN = [1.7, 0.8, 0.35];
   const flowing = links.filter((l) => LINKS[l.type].flow);
-  const pulses = flowing.flatMap((link) => [0, 0.5].map((k) => ({ link, offset: Math.random() + k, speed: LINKS[link.type].flow * (0.8 + Math.random() * 0.4) })));
-  const pulsePositions = new Float32Array(pulses.length * 3);
-  const pulseColors = new Float32Array(pulses.length * 3);
+  const pulses = flowing.flatMap((link) => [0, 1 / 3, 2 / 3].map((k) => ({
+    link, offset: (k + Math.random() * 0.08) % 1, speed: LINKS[link.type].flow * (0.8 + Math.random() * 0.4),
+  })));
+  const pulsePositions = new Float32Array(pulses.length * TAIL.length * 3);
+  const pulseColors = new Float32Array(pulses.length * TAIL.length * 3);
   pulses.forEach((pulse, i) => {
-    const c = new THREE.Color(LINKS[pulse.link.type].color);
-    pulseColors.set([c.r, c.g, c.b], i * 3);
+    const base = new THREE.Color(LINKS[pulse.link.type].color);
+    TAIL.forEach((_, j) => {
+      const c = base.clone().multiplyScalar(TAIL_GAIN[j]);
+      pulseColors.set([c.r, c.g, c.b], (i * TAIL.length + j) * 3);
+    });
   });
   const pulseGeometry = track(new THREE.BufferGeometry());
   pulseGeometry.setAttribute("position", new THREE.BufferAttribute(pulsePositions, 3));
   pulseGeometry.setAttribute("color", new THREE.BufferAttribute(pulseColors, 3));
-  const pulseMaterial = track(new THREE.PointsMaterial({ size: 2.6, map: glow, vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const pulseMaterial = track(new THREE.PointsMaterial({
+    size: 7.5, sizeAttenuation: false, map: glow, vertexColors: true, transparent: true, opacity: 0.95,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+  }));
   scene.add(new THREE.Points(pulseGeometry, pulseMaterial));
 
   const activeLinks = new Set();
@@ -524,6 +538,27 @@ export function mountGraph(container, data, { onSelect }) {
     b.addEventListener("click", onClick);
     return b;
   };
+  let glowLevel = 0.6;
+  try {
+    const saved = localStorage.getItem("alma-graph-glow");
+    const parsed = saved === null ? NaN : Number(saved);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) glowLevel = parsed;
+  } catch (_error) { /* Storage can be disabled; the slider still works for this view. */ }
+  const glowControl = element(toolbar, "label", `${glass}display:flex;align-items:center;gap:7px;padding:6px 10px;`);
+  const glowLabel = element(glowControl, "span", "white-space:nowrap;", `发光 ${Math.round(glowLevel * 100)}%`);
+  const glowSlider = element(glowControl, "input", "width:86px;accent-color:#7fd3ea;cursor:pointer;");
+  glowSlider.type = "range";
+  glowSlider.min = "0";
+  glowSlider.max = "100";
+  glowSlider.step = "5";
+  glowSlider.value = String(Math.round(glowLevel * 100));
+  glowSlider.setAttribute("aria-label", "调节节点发光强度");
+  glowSlider.addEventListener("input", () => {
+    glowLevel = Number(glowSlider.value) / 100;
+    glowLabel.textContent = `发光 ${glowSlider.value}%`;
+    applyGlow();
+    try { localStorage.setItem("alma-graph-glow", String(glowLevel)); } catch (_error) { /* no-op */ }
+  });
 
   // ------------------------------------------------------------------ provenance and explanations
   function chain(node) {
@@ -546,19 +581,27 @@ export function mountGraph(container, data, { onSelect }) {
     for (const link of [...node.in, ...node.out]) keep.add(other(link, node).id);
     return keep;
   }
+  function applyGlow(keep = null) {
+    bloomPass.strength = 0.85 * glowLevel;
+    for (const node of nodes) {
+      const on = !keep || keep.has(node.id);
+      node.halo.material.opacity = (on ? 0.55 * node.baseOpacity : 0.02) * glowLevel;
+    }
+  }
   function highlight(keep) {
     for (const node of nodes) {
       const on = !keep || keep.has(node.id);
       node.mesh.material.opacity = on ? node.baseOpacity : 0.05;
-      node.halo.material.opacity = on ? 0.55 * node.baseOpacity : 0.02;
       if (node.sprite) node.sprite.material.opacity = on ? 1 : 0.1;
       if (node.ribbon) node.ribbon.material.opacity = on ? 0.35 : 0.04;
     }
+    applyGlow(keep);
     for (const info of Object.values(linkGroups)) info.material.opacity = keep ? info.baseOpacity * 0.25 : info.baseOpacity;
-    pulseMaterial.opacity = keep ? 0.25 : 1;
+    pulseMaterial.opacity = keep ? 0.3 : 0.95;
     activeLinks.clear();
     if (keep) for (const link of links) if (keep.has(link.a.id) && keep.has(link.b.id)) activeLinks.add(link);
   }
+  applyGlow();
   function drawActive() {
     const list = [...activeLinks].filter(linkInView);
     const positions = new Float32Array(list.length * 6);
@@ -749,13 +792,23 @@ export function mountGraph(container, data, { onSelect }) {
     const seconds = (now - clockStart) / 1000;
     pulses.forEach((pulse, i) => {
       const { a, b } = pulse.link;
+      const base = i * TAIL.length * 3;
       if (!linkInView(pulse.link)) {
-        pulsePositions.set([0, -1e5, 0], i * 3);
+        for (let j = 0; j < TAIL.length; j += 1) pulsePositions.set([0, -1e5, 0], base + j * 3);
         return;
       }
       const t = (seconds * pulse.speed + pulse.offset) % 1;
       const [from, to] = LINKS[pulse.link.type].reverse ? [b.pos, a.pos] : [a.pos, b.pos];
-      pulsePositions.set([from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t, from.z + (to.z - from.z) * t], i * 3);
+      TAIL.forEach((lag, j) => {
+        // A comet's tail trails behind the head; segments that would fall outside the link are hidden.
+        const at = t - lag;
+        if (at < 0) {
+          pulsePositions.set([0, -1e5, 0], base + j * 3);
+          return;
+        }
+        pulsePositions.set([from.x + (to.x - from.x) * at, from.y + (to.y - from.y) * at,
+          from.z + (to.z - from.z) * at], base + j * 3);
+      });
     });
     pulseGeometry.attributes.position.needsUpdate = true;
     for (const node of nodes) {

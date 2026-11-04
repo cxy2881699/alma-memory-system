@@ -137,6 +137,11 @@
     .list { display: grid; gap: 10px; margin-top: 16px; }
     .list-item { border: 1px solid var(--line); border-radius: 11px; background: var(--surface); padding: 15px; }
     .list-item:hover { border-color: #c3d0c6; }
+    .list-item.expanded { border-color: var(--accent); }
+    .inline-detail { margin-top: 16px; padding-top: 16px; border-top: 1px dashed var(--line); }
+    .inline-detail h3 { margin-top: 0; }
+    .pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 16px; }
+    .pagination .help { min-width: 0; text-align: center; }
     .item-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
     .item-title { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; white-space: pre-wrap; }
     .item-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; color: var(--muted); font-size: 12px; }
@@ -300,7 +305,11 @@
       <div id="memory-error" class="notice error" role="alert" hidden></div>
       <div id="memory-result-note" class="description" aria-live="polite"></div>
       <div id="memory-list" class="list"></div>
-      <article id="memory-detail" class="card" aria-live="polite" hidden></article>
+      <nav id="memory-pagination" class="pagination" aria-label="记忆分页" hidden>
+        <button id="memory-prev" class="button small" type="button">上一页</button>
+        <span id="memory-page-status" class="help" aria-live="polite"></span>
+        <button id="memory-next" class="button small" type="button">下一页</button>
+      </nav>
     </section>
 
     <section id="panel-activity" class="panel" role="tabpanel" aria-labelledby="tab-activity" hidden>

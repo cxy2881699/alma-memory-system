@@ -24,6 +24,7 @@ from .models import (
     EPISODE_STATUSES,
     RECALLABLE,
     STEP_KINDS,
+    Claim,
     CognitiveCommit,
     Entity,
     EntityRelation,
@@ -47,8 +48,30 @@ from .repository import GitMemoryRepository
 from .runtime import RuntimeStore
 from .text import strip_memory_context, truncate
 
-POLICY_VERSION = "extract-v2"
+POLICY_VERSION = "extract-v3"
 MEMORY_TYPES = {"decision", "convention", "preference", "fact", "experience", "event", "todo", "insight"}
+# Agent actions may only survive as a process record, never as a user preference or fact.
+AGENT_ACTION_TYPES = {"event", "experience"}
+# "用户…" content backed only by the Agent's own words or tool output is contamination.
+USER_SUBJECT = re.compile(r"^\s*(用户|我(?!们))")
+AGENT_SUBJECT = re.compile(r"^\s*(?:Agent|助手|AI|Claude|Codex|Cursor|模型)", re.IGNORECASE)
+
+
+def _claim(value: Any) -> Claim:
+    try:
+        return Claim(str(value or "").strip().lower())
+    except ValueError:
+        return Claim.user_fact
+
+
+def _grounds_user_claim(content: str, evidence: list[Evidence], turn: SourceEvent) -> bool:
+    """A sentence about the user needs the user's own words, not a summary of what the Agent did."""
+    if not USER_SUBJECT.search(content):
+        return True
+    if any(item.role == "user" for item in evidence):
+        return True
+    # The user may have restated or endorsed the Agent's words in this turn.
+    return turn.user_text.strip() != "" and any(item.role == "assistant" and item.quote in turn.user_text for item in evidence)
 OP_LABELS = {"add": "新增", "update": "更新", "support": "确认", "supersede": "取代", "dispute": "存疑",
              "explicit": "记住", "revise": "修订", "deprecate": "弃用", "review": "待复核", "undo": "撤销",
              "merge": "合并", "insight": "提炼", "expire": "过期", "keep": "保留", "episode": "经历", "relation": "关系"}
@@ -276,6 +299,26 @@ class Cognition:
         episodes.sort(key=lambda e: (not any(s.agent_id == event.agent_id for s in e.steps[-1:]), -e.updated_at.timestamp()))
         return episodes[:limit]
 
+    @staticmethod
+    def _validated_claim(proposal: dict, content: str, evidence: list[Evidence], event: SourceEvent,
+                         memory_type: str) -> Claim | None:
+        """Classify who a proposal is about; drop the cases that would misattribute an Agent action."""
+        claim = _claim(proposal.get("claim"))
+        if claim == Claim.user_instruction:
+            # A request is the user's own words; it needs user evidence like any user fact.
+            return Claim.user_instruction if _grounds_user_claim(content, evidence, event) else None
+        if claim == Claim.agent_action:
+            if not any(item.role in ("assistant", "tool") for item in evidence):
+                # The model called the user's request an Agent action: it is still the user's instruction.
+                return Claim.user_instruction if any(item.role == "user" for item in evidence) else None
+            if memory_type not in AGENT_ACTION_TYPES or USER_SUBJECT.search(content):
+                # An Agent operation does not belong in durable user facts/preferences.
+                return None
+            return Claim.agent_action
+        if not _grounds_user_claim(content, evidence, event):
+            return None
+        return Claim.user_fact
+
     def _evidence(self, event: SourceEvent, raw: Any) -> list[Evidence]:
         sources = {
             "user": _norm(event.user_text),
@@ -315,11 +358,20 @@ class Cognition:
             conditions = _norm(str(proposal.get("conditions") or ""))[:300]
             if epistemic == Epistemic.inferred and not conditions:
                 continue
+            memory_type = str(proposal.get("type") or "fact").lower()
+            claim = self._validated_claim(proposal, content, evidence, event, memory_type)
+            if claim is None:
+                continue
+            if epistemic == Epistemic.inferred and claim == Claim.agent_action:
+                continue
             target_id = proposal.get("target_id")
             target = changes.current(target_id, known[target_id]) if isinstance(target_id, str) and target_id in known else None
             if op not in ("add", "support", "update", "supersede", "dispute") or (op != "add" and target is None):
                 op = "add"
             if op in ("support", "update"):
+                if claim == Claim.agent_action:
+                    # An Agent operation must not confirm or rewrite a durable memory.
+                    continue
                 updated = target.model_copy(deep=True)
                 if event.privacy_mode == "local_only":
                     updated.sync_remote = False
@@ -336,7 +388,7 @@ class Cognition:
                 continue
             if not content:
                 continue
-            memory = self._new_memory(event, proposal, content, epistemic, conditions, evidence, model_version)
+            memory = self._new_memory(event, proposal, content, epistemic, conditions, evidence, model_version, claim)
             memory.entities = self._entities(event, proposal.get("entities"), memory.space, changes)
             same = changes.current(memory.id)
             if same is not None and same.status in RECALLABLE:
@@ -508,7 +560,7 @@ class Cognition:
             memory.keywords = list(dict.fromkeys([*memory.keywords, *[str(k)[:40] for k in keywords if k]]))[:16]
 
     def _new_memory(self, event: SourceEvent, proposal: dict, content: str, epistemic: Epistemic, conditions: str,
-                    evidence: list[Evidence], model_version: str) -> Memory:
+                    evidence: list[Evidence], model_version: str, claim: Claim = Claim.user_fact) -> Memory:
         memory_type = str(proposal.get("type") or "fact").lower()
         memory_type = memory_type if memory_type in MEMORY_TYPES else "fact"
         space = "user/shared" if proposal.get("scope") == "user" or not event.project_id else event.space
@@ -522,6 +574,7 @@ class Cognition:
             space=space,
             project_id=event.project_id if space != "user/shared" else "",
             epistemic=epistemic,
+            claim=claim,
             confidence=self._confidence(proposal),
             conditions=conditions,
             valid_to=valid_to,

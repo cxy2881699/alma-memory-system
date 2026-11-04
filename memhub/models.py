@@ -45,6 +45,14 @@ class Epistemic(str, Enum):
     inferred = "inferred"
 
 
+class Claim(str, Enum):
+    """Who a memory is about, so an Agent's own operation is never rewritten as user behavior."""
+
+    user_instruction = "user_instruction"  # the user asked for something to be done
+    user_fact = "user_fact"                # the user stated a fact, experience, or preference
+    agent_action = "agent_action"          # the Agent itself performed an operation
+
+
 class Evidence(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -126,6 +134,8 @@ class Memory(BaseModel):
     # Consolidation depth: 0 for memories, 1 for insights from memories, 2 for insights from insights, ...
     level: int = Field(default=0, ge=0)
     epistemic: Epistemic = Epistemic.explicit
+    # Older memories predate this field and are treated as user facts.
+    claim: Claim = Claim.user_fact
     confidence: float = Field(default=0.9, ge=0, le=1)
     conditions: str = ""
     valid_to: str | None = None

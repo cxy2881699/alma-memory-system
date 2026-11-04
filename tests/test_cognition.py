@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from conftest import use_fake_gateway
-from memhub.models import MemoryStatus, SourceEvent, stable_id, utcnow
+from memhub.models import Claim, MemoryStatus, SourceEvent, stable_id, utcnow
 
 
 def turn(hub, agent: str, user: str, assistant: str = "好的。", session: str = "s1", index: int = 0, cwd: str = "") -> SourceEvent:
@@ -132,3 +132,61 @@ async def test_deprecating_a_raw_turn_deprecates_what_came_only_from_it(hub, two
     hub.rebuild()
     assert not hub.recall(a, "部署")["items"]
     assert hub.repository.get_event(event.event_id) is not None  # the raw turn itself is kept
+
+
+def propose(content: str, role: str, quote: str, **extra) -> dict:
+    return {"op": "add", "type": "fact", "scope": "user", "content": content, "epistemic": "observed",
+            "evidence": [{"role": role, "quote": quote}], **extra}
+
+
+@pytest.mark.asyncio
+async def test_agent_actions_are_never_rewritten_as_user_behavior(hub, two_agents):
+    a, _ = two_agents
+    user = "帮我把项目里的临时文件删掉"
+    assistant = "已删除 3 个临时文件：a.tmp、b.tmp、c.tmp"
+    fake = use_fake_gateway(hub, [{"memories": [
+        propose("用户删除了项目里的 3 个临时文件", "assistant", "已删除 3 个临时文件"),
+        propose("用户要求删除项目里的临时文件", "user", user, claim="user_instruction"),
+        {"op": "add", "type": "preference", "scope": "user", "content": "用户习惯删除临时文件",
+         "claim": "agent_action", "epistemic": "observed",
+         "evidence": [{"role": "assistant", "quote": "已删除 3 个临时文件"}]},
+        {"op": "add", "type": "event", "scope": "user", "content": "Agent 删除了 3 个临时文件",
+         "claim": "agent_action", "epistemic": "observed",
+         "evidence": [{"role": "assistant", "quote": "已删除 3 个临时文件"}]},
+    ]}])
+    event = turn(hub, a, user, assistant)
+    assert await hub.process_pending() == 1
+    payload = fake.calls[0][1]
+    assert payload["TURN"]["assistant"].startswith("已删除") and payload["TURN"]["user"] == user
+
+    memories = {m.content: m for m in hub.repository.list_memories()}
+    # The Agent's action is not the user's behavior and not a user preference.
+    assert "用户删除了项目里的 3 个临时文件" not in memories
+    assert "用户习惯删除临时文件" not in memories
+    # A request stays an instruction, attributed to the user's own words.
+    instruction = memories["用户要求删除项目里的临时文件"]
+    assert instruction.claim == Claim.user_instruction and instruction.evidence[0].role == "user"
+    # A process record is allowed, but it says "Agent", never "用户".
+    action = memories["Agent 删除了 3 个临时文件"]
+    assert action.claim == Claim.agent_action and action.type == "event"
+    # Agent actions are activity, not injectable user knowledge.
+    assert all(item["memory"]["claim"] != "agent_action" for item in hub.recall(a, "删除临时文件")["items"])
+    assert {m.id for m in memories.values() if m.claim == Claim.agent_action}.isdisjoint(
+        {item["memory"]["id"] for item in hub.recall(a, "删除临时文件")["items"]})
+    assert event.user_text == user
+
+
+@pytest.mark.asyncio
+async def test_user_fact_claim_defaults_and_backward_compatibility(hub, two_agents):
+    a, _ = two_agents
+    use_fake_gateway(hub, [{"memories": [add("用户偏好深色主题", "我喜欢深色主题", type="preference", scope="user")]}])
+    turn(hub, a, "我喜欢深色主题", "好的，已记录。")
+    await hub.process_pending()
+    memory = hub.repository.list_memories()[0]
+    assert memory.claim == Claim.user_fact
+    # Memories written before the field existed load as user facts.
+    raw = memory.model_dump(mode="json")
+    raw.pop("claim")
+    from memhub.models import Memory
+
+    assert Memory.model_validate(raw).claim == Claim.user_fact

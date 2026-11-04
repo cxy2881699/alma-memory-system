@@ -2,9 +2,15 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
+  const PAGE_SIZE = 20;
   const state = {
     status: null,
     memories: [],
+    memoryPage: 1,
+    memoryFilters: "",
+    expandedMemoryId: "",
+    pendingMemoryId: "",
+    pendingMemoryFocus: false,
     model: { providers: [], purposes: {} },
     selectedProviderId: "",
     memoryRequest: 0,
@@ -46,6 +52,12 @@
     user: "用户原话",
     assistant: "Agent 回复",
     tool: "工具结果",
+    user_instruction: "用户指令",
+    user_fact: "用户事实",
+    agent_action: "Agent 操作",
+    explicit: "用户明说",
+    observed: "观察所得",
+    inferred: "推断",
   };
 
   function make(tag, className = "", text = "") {
@@ -327,16 +339,51 @@
     return make("span", `pill ${kind}`, label(status));
   }
 
-  function renderMemories(items) {
+  function memoryPageCount() {
+    return Math.max(1, Math.ceil(state.memories.length / PAGE_SIZE));
+  }
+
+  function syncPagination() {
+    const nav = $("memory-pagination");
+    const pages = memoryPageCount();
+    const total = state.memories.length;
+    const page = Math.min(Math.max(1, state.memoryPage), pages);
+    state.memoryPage = page;
+    nav.hidden = total <= PAGE_SIZE;
+    $("memory-prev").disabled = page <= 1;
+    $("memory-next").disabled = page >= pages;
+    $("memory-page-status").textContent = `第 ${page} / ${pages} 页 · 共 ${total} 条 · 每页 ${PAGE_SIZE} 条`;
+  }
+
+  function closeInlineDetail() {
+    state.expandedMemoryId = "";
+    for (const open of $("memory-list").querySelectorAll(".inline-detail")) open.remove();
+    for (const item of $("memory-list").querySelectorAll(".list-item.expanded")) {
+      item.classList.remove("expanded");
+      if (item.dataset.placeholder === "true") item.remove();
+    }
+    for (const button of $("memory-list").querySelectorAll(".item-actions .button[aria-expanded]")) button.setAttribute("aria-expanded", "false");
+  }
+
+  function renderMemories() {
     const list = $("memory-list");
     list.replaceChildren();
-    $("memory-result-note").textContent = `找到 ${items.length} 条记忆`;
-    if (!items.length) {
+    // Inline details do not survive a list rebuild (new page or new search).
+    state.expandedMemoryId = "";
+    const total = state.memories.length;
+    $("memory-result-note").textContent = `找到 ${total} 条记忆`;
+    if (!total) {
+      $("memory-pagination").hidden = true;
+      state.expandedMemoryId = "";
       list.append(emptyState("没有匹配的记忆。可以尝试更短的关键词，或勾选“包含已停用”。"));
       return;
     }
-    for (const memory of items) {
+    const pages = memoryPageCount();
+    state.memoryPage = Math.min(Math.max(1, state.memoryPage), pages);
+    const start = (state.memoryPage - 1) * PAGE_SIZE;
+    for (const memory of state.memories.slice(start, start + PAGE_SIZE)) {
       const item = make("article", "list-item");
+      item.dataset.memoryId = memory.id;
       const top = make("div", "item-top");
       const heading = make("p", "item-title", truncate(memory.content));
       top.append(heading, statusPill(memory.status));
@@ -349,20 +396,39 @@
         make("span", "", date(memory.updated_at)),
       );
       const actions = make("div", "item-actions");
-      const detail = make("button", "button small", "查看依据与版本");
-      detail.type = "button";
-      detail.addEventListener("click", () => loadMemoryDetail(memory.id));
-      actions.append(detail);
+      const toggle = make("button", "button small", "查看依据与版本");
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.addEventListener("click", () => {
+        if (state.expandedMemoryId === memory.id) {
+          closeInlineDetail();
+          return;
+        }
+        void loadMemoryDetail(memory.id);
+      });
+      actions.append(toggle);
       append(item, top, meta, actions);
       list.append(item);
     }
+    syncPagination();
   }
 
-  async function loadMemories() {
+  async function loadMemories({ resetPage = false } = {}) {
     const requestId = ++state.memoryRequest;
+    const filters = JSON.stringify([
+      $("memory-query").value.trim(),
+      $("memory-space").value.trim(),
+      $("include-inactive").checked,
+    ]);
+    if (filters !== state.memoryFilters) {
+      state.memoryFilters = filters;
+      state.memoryPage = 1;
+    }
+    if (resetPage) state.memoryPage = 1;
+    state.expandedMemoryId = "";
     hideNotice($("memory-error"));
-    hideNotice($("memory-detail"));
     $("memory-result-note").textContent = "";
+    $("memory-pagination").hidden = true;
     $("memory-list").replaceChildren(make("div", "loading", "正在读取记忆…"));
     const params = new URLSearchParams({
       query: $("memory-query").value.trim(),
@@ -372,12 +438,23 @@
     try {
       const data = await api(`/v1/memories?${params.toString()}`);
       if (requestId !== state.memoryRequest) return;
+      const pending = state.pendingMemoryId;
+      const pendingFocus = state.pendingMemoryFocus;
+      state.pendingMemoryId = "";
+      state.pendingMemoryFocus = false;
       state.memories = Array.isArray(data.items) ? data.items : [];
+      if (pending) {
+        // Show the page that contains the memory opened from another tab.
+        const index = state.memories.findIndex((m) => m.id === pending);
+        if (index >= 0) state.memoryPage = Math.floor(index / PAGE_SIZE) + 1;
+      }
       updateSpaceSuggestions(state.memories);
-      renderMemories(state.memories);
+      renderMemories();
+      if (pending) void loadMemoryDetail(pending, { focus: pendingFocus });
     } catch (error) {
       if (requestId !== state.memoryRequest) return;
       $("memory-list").replaceChildren();
+      $("memory-pagination").hidden = true;
       $("memory-result-note").textContent = "";
       showError($("memory-error"), error, "搜索失败");
     }
@@ -422,9 +499,10 @@
   }
 
   async function refreshChangedMemory(memoryId) {
+    // Jump to the page that now contains the touched memory (edits re-sort it by
+    // update time), then reopen its inline detail without stealing focus.
+    state.pendingMemoryId = memoryId;
     await loadMemories();
-    // Reopen details after the list refresh has closed the stale revision.
-    await loadMemoryDetail(memoryId, false);
   }
 
   function correctionForm(memory) {
@@ -473,29 +551,32 @@
     return form;
   }
 
-  function renderMemoryDetail(data) {
+  function renderMemoryDetail(data, detail) {
     const memory = data.memory || {};
     const revisions = Array.isArray(data.revisions) ? data.revisions : [];
-    const detail = $("memory-detail");
     detail.replaceChildren();
 
     const head = make("div", "detail-head");
     const headingWrap = make("div");
-    append(headingWrap, make("h3", "", "记忆详情"), make("div", "help mono", memory.id));
+    const heading = make("h3", "", "记忆详情");
+    heading.tabIndex = -1;
+    append(headingWrap, heading, make("div", "help mono", memory.id));
     const close = make("button", "button small", "关闭详情");
     close.type = "button";
-    close.addEventListener("click", () => { detail.hidden = true; });
+    close.addEventListener("click", () => closeInlineDetail());
     append(head, headingWrap, close);
 
     const content = make("div", "memory-content", memory.content);
     const tags = make("div", "tags");
     append(tags, statusPill(memory.status), make("span", "pill neutral", label(memory.type)), make("span", "pill neutral", `可信度 ${number(memory.confidence)}`));
+    if (memory.claim && memory.claim !== "user_fact") tags.append(make("span", "pill neutral", label(memory.claim)));
 
     const metadata = make("dl", "kv");
     fillKV(metadata, [
       ["空间", memory.space],
       ["来源 Agent", memory.source_agent],
       ["认知来源", memory.epistemic],
+      ["归属", label(memory.claim || "user_fact")],
       ["层级", memory.layer === "core" ? "整合记忆" : "单次对话"],
       ["当前版本", memory.revision],
       ["适用条件", memory.conditions],
@@ -582,21 +663,48 @@
     detail.hidden = false;
   }
 
-  async function loadMemoryDetail(memoryId, scroll = true) {
-    const detail = $("memory-detail");
-    detail.replaceChildren(make("div", "loading", "正在读取记忆详情…"));
-    detail.hidden = false;
-    if (scroll) detail.scrollIntoView({ behavior: "smooth", block: "start" });
+  async function loadMemoryDetail(memoryId, { focus = false } = {}) {
+    closeInlineDetail();
+    const list = $("memory-list");
+    let item = null;
+    for (const candidate of list.querySelectorAll(".list-item[data-memory-id]")) {
+      if (candidate.dataset.memoryId === memoryId) {
+        item = candidate;
+        break;
+      }
+    }
+    if (!item) {
+      // Reached from the activity or graph tab: show the details at the top of the
+      // memory list instead of dumping the user at the bottom of the page.
+      item = make("article", "list-item expanded");
+      item.dataset.memoryId = memoryId;
+      item.dataset.placeholder = "true";
+      append(item, make("p", "help", "这条记忆不在当前搜索结果中，以下是直接打开的依据与版本。"));
+      list.prepend(item);
+    }
+    item.classList.add("expanded");
+    const button = item.querySelector(".item-actions .button[aria-expanded]");
+    if (button) button.setAttribute("aria-expanded", "true");
+    const detail = make("div", "inline-detail");
+    detail.setAttribute("role", "region");
+    detail.setAttribute("aria-label", "记忆详情");
+    detail.append(make("div", "loading", "正在读取记忆详情…"));
+    item.append(detail);
+    state.expandedMemoryId = memoryId;
+    item.scrollIntoView({ behavior: "smooth", block: "nearest" });
     try {
       const data = await api(`/v1/memories/${encodeURIComponent(memoryId)}`);
-      renderMemoryDetail(data);
+      if (state.expandedMemoryId !== memoryId) return;
+      renderMemoryDetail(data, detail);
+      if (focus) detail.querySelector("h3")?.focus({ preventScroll: true });
     } catch (error) {
+      if (state.expandedMemoryId !== memoryId) return;
       detail.replaceChildren();
       const notice = make("div");
       showError(notice, error, "无法读取详情");
       const close = make("button", "button small", "关闭");
       close.type = "button";
-      close.addEventListener("click", () => { detail.hidden = true; });
+      close.addEventListener("click", () => closeInlineDetail());
       append(detail, notice, close);
     }
   }
@@ -618,8 +726,11 @@
     link.href = "#";
     link.addEventListener("click", (event) => {
       event.preventDefault();
+      // Let the memories tab load the search results, then open the detail inline
+      // on the page that contains this memory.
+      state.pendingMemoryId = memory.id;
+      state.pendingMemoryFocus = true;
       activateTab("memories");
-      void loadMemoryDetail(memory.id);
     });
     append(block, tags, link);
     return block;
@@ -749,8 +860,8 @@
       const { mountGraph } = await import(`/static/graph.js?v=${pageLoadedAt}`);
       graphView = mountGraph(canvas, data, {
         onSelect: (node) => {
+          state.pendingMemoryId = node.id;
           activateTab("memories");
-          void loadMemoryDetail(node.id);
         },
       });
     } catch (error) {
@@ -1235,9 +1346,23 @@
     $("memory-search").addEventListener("submit", (event) => {
       event.preventDefault();
       const submit = event.currentTarget.querySelector("button[type='submit']");
-      void withBusy(submit, loadMemories, "搜索中…");
+      // A new search keeps the current page when the filters are unchanged and
+      // starts over at page 1 when they changed.
+      void withBusy(submit, () => loadMemories(), "搜索中…");
     });
-    $("include-inactive").addEventListener("change", () => { void loadMemories(); });
+    $("include-inactive").addEventListener("change", () => { void loadMemories({ resetPage: true }); });
+    $("memory-prev").addEventListener("click", () => {
+      if (state.memoryPage <= 1) return;
+      state.memoryPage -= 1;
+      renderMemories();
+      $("memory-list").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    $("memory-next").addEventListener("click", () => {
+      if (state.memoryPage >= memoryPageCount()) return;
+      state.memoryPage += 1;
+      renderMemories();
+      $("memory-list").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
     $("refresh-activity").addEventListener("click", (event) => withBusy(event.currentTarget, loadActivity, "刷新中…"));
     $("refresh-graph").addEventListener("click", (event) => withBusy(event.currentTarget, loadGraph, "绘制中…"));
     $("graph-inactive").addEventListener("change", () => { void loadGraph(); });
