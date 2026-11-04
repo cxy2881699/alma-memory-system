@@ -12,6 +12,8 @@ from .models import (
     AgentProfile,
     CognitiveCommit,
     Entity,
+    EntityRelation,
+    Episode,
     Memory,
     MemoryRevision,
     ProjectProfile,
@@ -24,7 +26,7 @@ SYSTEM_AUTHOR = "memory-hub"
 # Created identically by every fresh install; the remote copy always wins when joining.
 SCAFFOLD_FILES = {"README.md", ".gitignore", "schema/version.json"}
 PRIVATE_DIRS = ("private_events", "private_memories", "private_revisions", "private_commits", "private_deprecations",
-                "private_entities")
+                "private_entities", "private_episodes", "private_relations")
 
 
 class WriteLock:
@@ -116,8 +118,8 @@ class GitMemoryRepository:
     # ------------------------------------------------------------------ setup / git
     def initialize(self, remote: str | None = None) -> None:
         with self._lock:
-            for directory in ("events", "memories", "revisions", "entities", "commits", "agents", "projects",
-                              "deprecations/events", "schema"):
+            for directory in ("events", "memories", "revisions", "entities", "episodes", "relations", "commits", "agents",
+                              "projects", "deprecations/events", "schema"):
                 (self.root / directory).mkdir(parents=True, exist_ok=True)
             self._write_if_missing(self.root / "schema/version.json", {"format": "agent-memory", "version": "0.3", "updated_at": iso_now()})
             self._write_if_missing(
@@ -127,6 +129,8 @@ class GitMemoryRepository:
                 "- `events/<agent@device>/<session>/` raw conversation turns (never rewritten)\n"
                 "- `memories/` current memories; `revisions/` every version of every memory\n"
                 "- `entities/` people, projects, modules and tools that memories are about (graph nodes)\n"
+                "- `episodes/` processes over several turns: goal, ordered steps, outcome\n"
+                "- `relations/` subject —predicate→ object between entities, with validity dates\n"
                 "- `commits/` cognitive commits; `deprecations/` deprecated sources\n\n"
                 "Commit authors are `agent@device`, so `git log --author=claude-code@macmini` shows what that agent changed.\n"
                 "Do not store API keys or tokens here.\n",
@@ -396,22 +400,49 @@ class GitMemoryRepository:
             paths.extend((self.root / base / _safe(memory_id)).glob("*.json"))
         return sorted((MemoryRevision.model_validate(_read_json(p)) for p in paths), key=lambda r: r.revision)
 
-    def put_entity(self, entity: Entity) -> None:
-        base, stale = ("entities", "private_entities") if entity.sync_remote else ("private_entities", "entities")
+    # Entities, episodes and entity relations: one JSON file each, under `<kind>/` or `private_<kind>/`.
+    def _put_object(self, kind: str, obj) -> None:
+        base, stale = (kind, f"private_{kind}") if obj.sync_remote else (f"private_{kind}", kind)
         with self._lock:
-            self._atomic_json(self.root / base / f"{_safe(entity.id)}.json", entity)
-            (self.root / stale / f"{_safe(entity.id)}.json").unlink(missing_ok=True)
+            self._atomic_json(self.root / base / f"{_safe(obj.id)}.json", obj)
+            (self.root / stale / f"{_safe(obj.id)}.json").unlink(missing_ok=True)
 
-    def get_entity(self, entity_id: str) -> Entity | None:
-        for base in ("entities", "private_entities"):
-            path = self.root / base / f"{_safe(entity_id)}.json"
+    def _get_object(self, kind: str, object_id: str, model):
+        for base in (kind, f"private_{kind}"):
+            path = self.root / base / f"{_safe(object_id)}.json"
             if path.exists():
-                return Entity.model_validate(_read_json(path))
+                return model.model_validate(_read_json(path))
         return None
 
+    def _list_objects(self, kind: str, model) -> list:
+        return [model.model_validate(_read_json(p)) for base in (kind, f"private_{kind}") for p in sorted((self.root / base).glob("*.json"))]
+
+    def put_entity(self, entity: Entity) -> None:
+        self._put_object("entities", entity)
+
+    def get_entity(self, entity_id: str) -> Entity | None:
+        return self._get_object("entities", entity_id, Entity)
+
     def list_entities(self) -> list[Entity]:
-        return [Entity.model_validate(_read_json(p))
-                for base in ("entities", "private_entities") for p in sorted((self.root / base).glob("*.json"))]
+        return self._list_objects("entities", Entity)
+
+    def put_episode(self, episode: Episode) -> None:
+        self._put_object("episodes", episode)
+
+    def get_episode(self, episode_id: str) -> Episode | None:
+        return self._get_object("episodes", episode_id, Episode)
+
+    def list_episodes(self) -> list[Episode]:
+        return self._list_objects("episodes", Episode)
+
+    def put_relation(self, relation: EntityRelation) -> None:
+        self._put_object("relations", relation)
+
+    def get_relation(self, relation_id: str) -> EntityRelation | None:
+        return self._get_object("relations", relation_id, EntityRelation)
+
+    def list_relations(self) -> list[EntityRelation]:
+        return self._list_objects("relations", EntityRelation)
 
     def put_commit(self, commit: CognitiveCommit) -> None:
         base = "commits" if commit.sync_remote else "private_commits"
@@ -424,7 +455,7 @@ class GitMemoryRepository:
         found: list[CognitiveCommit] = []
         for path in paths:
             commit = CognitiveCommit.model_validate(_read_json(path))
-            if commit.memory_ids:
+            if commit.memory_ids or commit.episode_ids or commit.relation_ids:
                 found.append(commit)
                 if len(found) >= limit:
                     break

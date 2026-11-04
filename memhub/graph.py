@@ -11,14 +11,19 @@ from typing import Any
 
 from .entities import normalize
 from .index import _json, processed_keys, usable_previous
-from .models import Entity, Memory, SourceEvent, content_hash, iso_now
+from .models import Entity, EntityRelation, Episode, Memory, SourceEvent, content_hash, iso_now
 from .repository import GitMemoryRepository
 from .text import terms
+
+# Bump when what is stored in Neo4j changes; an older graph is then rebuilt from Git on start.
+SCHEMA_VERSION = "2"
 
 SCHEMA = (
     "CREATE CONSTRAINT memory_id IF NOT EXISTS FOR (n:Memory) REQUIRE n.id IS UNIQUE",
     "CREATE CONSTRAINT event_key IF NOT EXISTS FOR (n:Event) REQUIRE n.key IS UNIQUE",
     "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (n:Entity) REQUIRE n.id IS UNIQUE",
+    "CREATE CONSTRAINT episode_id IF NOT EXISTS FOR (n:Episode) REQUIRE n.id IS UNIQUE",
+    "CREATE INDEX memory_created IF NOT EXISTS FOR (n:Memory) ON (n.created_at)",
     "CREATE INDEX memory_space_status IF NOT EXISTS FOR (n:Memory) ON (n.space, n.status)",
     "CREATE INDEX event_id IF NOT EXISTS FOR (n:Event) ON (n.event_id)",
     "CREATE INDEX event_session IF NOT EXISTS FOR (n:Event) ON (n.agent_id, n.session_id)",
@@ -31,11 +36,50 @@ SCHEMA = (
     "OPTIONS {indexConfig: {`fulltext.analyzer`: 'whitespace'}}",
 )
 
+# Turns of one session form a NEXT chain: the conversation's own timeline.
+LINK_SESSIONS = """
+MATCH (e:Event)
+WITH e.agent_id AS agent, e.session_id AS session, e ORDER BY e.turn_index, e.revision
+WITH agent, session, collect(e) AS turns
+UNWIND range(0, size(turns) - 2) AS i
+WITH turns[i] AS a, turns[i + 1] AS b
+MERGE (a)-[:NEXT]->(b)
+"""
+
+LINK_PREVIOUS_TURN = """
+MATCH (e:Event {key: $key})
+MATCH (p:Event {agent_id: e.agent_id, session_id: e.session_id}) WHERE p.turn_index < e.turn_index
+WITH e, p ORDER BY p.turn_index DESC, p.revision DESC LIMIT 1
+MERGE (p)-[:NEXT]->(e)
+"""
+
+UPSERT_EPISODES = """
+UNWIND $rows AS row
+MERGE (p:Episode {id: row.id})
+SET p.space = row.space, p.status = row.status, p.started_at = row.started_at, p.updated_at = row.updated_at,
+    p.title = row.title, p.json = row.json
+WITH p, row
+CALL (p) { MATCH (p)-[r:INCLUDES|LEARNED|ABOUT]->() DELETE r }
+CALL (p) { MATCH ()-[r:PRECEDES]->(p) DELETE r }
+CALL (p, row) { UNWIND row.steps AS s MATCH (e:Event {key: s.key}) MERGE (p)-[:INCLUDES {order: s.order, kind: s.kind}]->(e) }
+CALL (p, row) { UNWIND row.memories AS id MATCH (m:Memory {id: id}) MERGE (p)-[:LEARNED]->(m) }
+CALL (p, row) { UNWIND row.entities AS id MATCH (n:Entity {id: id}) MERGE (p)-[:ABOUT]->(n) }
+CALL (p, row) { MATCH (q:Episode {id: row.follows}) MERGE (q)-[:PRECEDES]->(p) }
+"""
+
+UPSERT_RELATIONS = """
+UNWIND $rows AS row
+MATCH (a:Entity {id: row.subject}), (b:Entity {id: row.object})
+MERGE (a)-[r:RELATES {id: row.id}]->(b)
+SET r.predicate = row.predicate, r.status = row.status, r.valid_from = row.valid_from, r.valid_to = row.valid_to,
+    r.space = row.space, r.json = row.json
+"""
+
 UPSERT_MEMORIES = """
 UNWIND $rows AS row
 MERGE (m:Memory {id: row.id})
 SET m.embedding = CASE WHEN m.text_hash = row.text_hash THEN m.embedding ELSE null END
-SET m.space = row.space, m.status = row.status, m.layer = row.layer, m.updated_at = row.updated_at,
+SET m.space = row.space, m.status = row.status, m.layer = row.layer, m.created_at = row.created_at, m.updated_at = row.updated_at,
     m.terms = row.terms, m.text_hash = row.text_hash, m.json = row.json
 WITH m, row
 CALL (m) { MATCH (m)-[r:REL|ABOUT|SUPPORTED_BY]->() DELETE r }
@@ -69,7 +113,8 @@ def _memory_row(memory: Memory) -> dict[str, Any]:
     targets |= {(source, "derived_from") for source in memory.derived_from}
     return {
         "id": memory.id, "space": memory.space, "status": memory.status.value, "layer": memory.layer,
-        "updated_at": memory.updated_at.isoformat(), "terms": " ".join(terms(text)), "text_hash": content_hash(text),
+        "created_at": memory.created_at.isoformat(), "updated_at": memory.updated_at.isoformat(),
+        "terms": " ".join(terms(text)), "text_hash": content_hash(text),
         "json": _json(memory.model_dump(mode="json")),
         "memories": [{"id": t, "type": kind} for t, kind in sorted(targets)],
         "events": sorted({f"{e.event_id}@{e.revision}" for e in memory.evidence if e.role != "memory"}),
@@ -89,6 +134,20 @@ def _event_row(event: SourceEvent, processed: bool, deprecated: bool) -> dict[st
 def _entity_row(entity: Entity) -> dict[str, Any]:
     return {"id": entity.id, "space": entity.space, "type": entity.type, "names": [normalize(n) for n in entity.names()],
             "json": _json(entity.model_dump(mode="json"))}
+
+
+def _episode_row(episode: Episode) -> dict[str, Any]:
+    return {"id": episode.id, "space": episode.space, "status": episode.status, "title": episode.title,
+            "started_at": episode.started_at.isoformat(), "updated_at": episode.updated_at.isoformat(),
+            "json": _json(episode.model_dump(mode="json")), "memories": episode.memory_ids, "entities": episode.entities,
+            "follows": episode.follows,
+            "steps": [{"key": f"{s.event_id}@{s.revision}", "order": s.order, "kind": s.kind} for s in episode.steps]}
+
+
+def _relation_row(relation: EntityRelation) -> dict[str, Any]:
+    return {"id": relation.id, "subject": relation.subject, "object": relation.object, "predicate": relation.predicate,
+            "status": relation.status, "valid_from": relation.valid_from, "valid_to": relation.valid_to,
+            "space": relation.space, "json": _json(relation.model_dump(mode="json"))}
 
 
 def _batches(items: list, size: int = 500) -> Iterable[list]:
@@ -126,7 +185,8 @@ class GraphIndex:
 
     @property
     def generation(self) -> str:
-        return self.get_metadata().get("index_generation", "")
+        meta = self.get_metadata()
+        return meta.get("index_generation", "") if meta.get("schema_version") == SCHEMA_VERSION else ""
 
     @property
     def watermark(self) -> str:
@@ -139,7 +199,7 @@ class GraphIndex:
         deprecated = repository.deprecated_events()
         processed = processed_keys(repository)
         with self.driver.session(database=self.database) as session:
-            session.run("MATCH (n) WHERE n:Memory OR n:Event OR n:Entity "
+            session.run("MATCH (n) WHERE n:Memory OR n:Event OR n:Entity OR n:Episode "
                         "CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 2000 ROWS").consume()
         events = [_event_row(e, e.key in processed, e.event_id in deprecated) for e in repository.list_events()]
         for rows in _batches(events):
@@ -148,8 +208,15 @@ class GraphIndex:
             self._run(UPSERT_ENTITIES, rows=rows)
         for rows in _batches([_memory_row(m) for m in repository.list_memories()]):
             self._run(UPSERT_MEMORIES, rows=rows)
+        # Episodes are written in start order so each one can link to the episode it follows.
+        for rows in _batches([_episode_row(e) for e in sorted(repository.list_episodes(), key=lambda e: e.started_at)]):
+            self._run(UPSERT_EPISODES, rows=rows)
+        for rows in _batches([_relation_row(r) for r in repository.list_relations()]):
+            self._run(UPSERT_RELATIONS, rows=rows)
+        self._run(LINK_SESSIONS)
         generation = f"graph_{uuid.uuid4().hex[:16]}"
-        self._set_metadata(index_generation=generation, created_at=iso_now(), repository_head=repository.head())
+        self._set_metadata(index_generation=generation, created_at=iso_now(), repository_head=repository.head(),
+                           schema_version=SCHEMA_VERSION)
         return generation
 
     # ------------------------------------------------------------------ memories
@@ -279,6 +346,34 @@ class GraphIndex:
     # ------------------------------------------------------------------ raw turns
     def upsert_event(self, event: SourceEvent, processed: bool = False) -> None:
         self._run(UPSERT_EVENTS, rows=[_event_row(event, processed, False)])
+        self._run(LINK_PREVIOUS_TURN, key=event.key)
+
+    # ------------------------------------------------------------------ episodes and entity relations
+    def upsert_episode(self, episode: Episode) -> None:
+        self._run(UPSERT_EPISODES, rows=[_episode_row(episode)])
+
+    def upsert_relation(self, relation: EntityRelation) -> None:
+        self._run(UPSERT_RELATIONS, rows=[_relation_row(relation)])
+
+    def episodes_in(self, spaces: list[str] | None) -> list[Episode]:
+        if spaces == []:
+            return []
+        rows = self._run("MATCH (p:Episode) WHERE $spaces IS NULL OR p.space IN $spaces RETURN p.json AS json", spaces=spaces)
+        return [Episode.model_validate_json(r["json"]) for r in rows]
+
+    def relations_in(self, spaces: list[str] | None) -> list[EntityRelation]:
+        if spaces == []:
+            return []
+        rows = self._run("MATCH ()-[r:RELATES]->() WHERE $spaces IS NULL OR r.space IN $spaces RETURN r.json AS json", spaces=spaces)
+        return [EntityRelation.model_validate_json(r["json"]) for r in rows]
+
+    def memories_in_range(self, start: str, end: str, spaces: list[str], statuses: list[str]) -> list[Memory]:
+        if not spaces or not statuses:
+            return []
+        rows = self._run("MATCH (m:Memory) WHERE m.created_at >= $start AND m.created_at < $end AND m.space IN $spaces "
+                         "AND m.status IN $statuses RETURN m.json AS json ORDER BY m.created_at",
+                         start=start, end=end, spaces=spaces, statuses=statuses)
+        return [Memory.model_validate_json(r["json"]) for r in rows]
 
     def recent_events(self, limit: int = 50, agent_id: str = "") -> list[dict[str, Any]]:
         rows = self._run("MATCH (e:Event) WHERE $agent = '' OR e.agent_id = $agent RETURN e.json AS json, "

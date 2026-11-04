@@ -24,7 +24,8 @@ from .model_gateway import PRESETS, ModelGateway
 from .neo4jd import Neo4jRuntime
 from .models import RECALLABLE, AgentProfile, Memory, MemoryStatus, SourceEvent, iso_now, stable_id, utcnow
 from .projects import ProjectRegistry
-from .recall import Recaller, VectorQuery, evidence_block, fit, is_deep, memory_line, raw_line, wrap
+from .recall import (Recaller, VectorQuery, episode_line, evidence_block, fit, is_deep, memory_line, raw_line,
+                     relation_line, wrap)
 from .repository import GitMemoryRepository, SyncConflict, public_remote
 from .runtime import RuntimeStore
 from .text import relevance, strip_memory_context, terms, truncate
@@ -315,6 +316,9 @@ class MemoryHub:
             if deep:
                 events = self.recaller.raw_evidence(hit.memory, spaces)
                 lines.extend(evidence_block(hit.memory, events, allow_missing=False))
+        for line, item_id in self._structure_lines(prompt[:4000], spaces, seen):
+            owner[line] = item_id
+            lines.append(line)
         raws = self.recaller.raw(prompt, spaces, limit=rs["raw_items"] + 3, unprocessed_only=not deep)
         raws = [e for e in raws if e.session_id != session_id][: (3 if deep else rs["raw_items"])]
         lines.extend(raw_line(e, 600 if deep else 160) for e in raws)
@@ -330,6 +334,15 @@ class MemoryHub:
         self.runtime.mark_delivered(key, ids)
         self.runtime.log_delivery(agent_id, session_id, truncate(prompt, 500), ids, "recall-v2" + ("-deep" if deep else ""))
         return {"context": context, "memory_ids": ids, "deep": deep, "project": project.name if project else ""}
+
+    def _structure_lines(self, prompt: str, spaces: list[str], seen: set[str]) -> list[tuple[str, str]]:
+        """Episodes (processes) and entity relations the question touches, as context lines with their ids."""
+        out = [(episode_line(e), e.id) for e in self.recaller.episodes(prompt, spaces, exclude=seen)]
+        relations = [r for r in self.recaller.relations(prompt, spaces) if r.id not in seen]
+        if relations:
+            names = {e.id: e.name for e in self.index.entities_in(spaces)}
+            out += [(relation_line(r, names), r.id) for r in relations]
+        return out
 
     def hook_mid(self, agent_id: str, session_id: str) -> dict[str, Any]:
         key = f"{agent_id}|{session_id}"
@@ -515,7 +528,7 @@ class MemoryHub:
         project = self._project(cwd)
         spaces = self.spaces_for(agent_id, project.space if project else "")
         hits = self.recaller.search(query, spaces, limit=limit, min_relevance=0.05, vector=self._vector_for_text(query))
-        lines = [memory_line(h.memory) for h in hits]
+        lines = [memory_line(h.memory) for h in hits] + [line for line, _ in self._structure_lines(query, spaces, set())]
         self.runtime.log_delivery(agent_id, session_id, truncate(query, 500), [h.memory.id for h in hits], "recall-v2-api")
         return {
             "items": [{"memory": h.memory.model_dump(mode="json"), "score": round(h.score, 4), "relevance": round(h.relevance, 4),
@@ -651,7 +664,8 @@ class MemoryHub:
         memories = memories[:limit]
         kept = {m.id for m in memories}
         nodes = [{"id": m.id, "kind": "core" if m.layer == "core" else "memory", "type": m.type, "label": m.content,
-                  "status": m.status.value, "space": m.space, "agent": m.source_agent, "t": m.created_at.isoformat()}
+                  "status": m.status.value, "space": m.space, "agent": m.source_agent, "t": m.created_at.isoformat(),
+                  "level": max(m.level, 1) if m.layer == "core" else 0}
                  for m in memories]
         links: list[dict[str, str]] = []
         entity_ids: set[str] = set()
@@ -661,7 +675,7 @@ class MemoryHub:
                 entity_ids.add(entity_id)
                 links.append({"source": m.id, "target": entity_id, "type": "about"})
             for source in m.derived_from:
-                if source in kept:
+                if source in kept or source.startswith("ep_"):
                     links.append({"source": source, "target": m.id, "type": "derived_from"})
             for relation in m.relations:
                 if relation.target_id in kept and relation.type in ("supersedes", "contradicts", "refines"):
@@ -670,13 +684,42 @@ class MemoryHub:
                 if evidence.role != "memory" and (evidence.event_id in events or len(events) < event_limit):
                     events.setdefault(evidence.event_id, evidence.revision)
                     links.append({"source": evidence.event_id, "target": m.id, "type": "extracted"})
+        episodes = sorted((e for e in self.repository.list_episodes() if include_inactive or e.status != "deprecated"),
+                          key=lambda e: e.started_at)[-300:]
+        for episode in episodes:
+            nodes.append({"id": episode.id, "kind": "episode", "type": episode.status, "label": episode.title, "status": episode.status,
+                          "goal": episode.goal, "outcome": episode.outcome, "space": episode.space, "agent": episode.source_agent,
+                          "t": episode.started_at.isoformat(), "t_end": episode.updated_at.isoformat(),
+                          "steps": [{"order": s.order, "kind": s.kind, "text": s.text, "at": s.at.isoformat(), "agent": s.agent_id}
+                                    for s in episode.steps]})
+            for step in episode.steps:
+                events.setdefault(step.event_id, step.revision)
+                links.append({"source": episode.id, "target": step.event_id, "type": "includes", "label": f"{step.order}"})
+            links += [{"source": episode.id, "target": m, "type": "learned"} for m in episode.memory_ids]
+            links += [{"source": episode.id, "target": e, "type": "about"} for e in episode.entities]
+            entity_ids.update(episode.entities)
+            if episode.follows:
+                links.append({"source": episode.follows, "target": episode.id, "type": "precedes"})
+        relations = [r for r in self.repository.list_relations() if include_inactive or r.status != "deprecated"]
+        for relation in relations:
+            entity_ids.update([relation.subject, relation.object])
+            links.append({"source": relation.subject, "target": relation.object, "type": "relates", "label": relation.predicate,
+                          "status": relation.status, "valid_from": relation.valid_from, "valid_to": relation.valid_to})
         agents: set[str] = set()
+        turns = []
         for event_id, revision in events.items():
             if event := self.index.get_event(event_id, revision):
                 agents.add(event.agent_id)
+                turns.append(event)
                 nodes.append({"id": event_id, "kind": "event", "type": "turn", "agent": event.agent_id,
+                              "session": event.session_id, "turn": event.turn_index,
                               "label": truncate(event.user_text or event.assistant_text, 200), "t": event.occurred_at.isoformat()})
                 links.append({"source": event.agent_id, "target": event_id, "type": "captured"})
+        # Consecutive turns of one session: the conversation's own timeline.
+        turns.sort(key=lambda e: (e.agent_id, e.session_id, e.turn_index))
+        for a, b in zip(turns, turns[1:]):
+            if (a.agent_id, a.session_id) == (b.agent_id, b.session_id):
+                links.append({"source": a.event_id, "target": b.event_id, "type": "next"})
         for agent_id in agents:
             profile = self.repository.get_agent(agent_id)
             nodes.append({"id": agent_id, "kind": "agent", "type": profile.kind if profile else "generic", "label": agent_id})

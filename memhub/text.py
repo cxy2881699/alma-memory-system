@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 MEMORY_CONTEXT_RE = re.compile(r"<memory_context>.*?</memory_context>\s*", re.S)
@@ -77,6 +78,42 @@ def relevance(query_terms: set[str], doc_terms: set[str]) -> float:
 
 def fts_query(query_terms: list[str]) -> str:
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in query_terms[:64])
+
+
+_CN_NUMBERS = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def time_range(text: str, now: datetime | None = None) -> tuple[str, str] | None:
+    """The period a question refers to ("昨天", "上周", "最近3天", "last week"), as UTC ISO bounds [start, end)."""
+    now = (now or datetime.now()).astimezone()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    folded = (text or "").casefold()
+    monday = today - timedelta(days=today.weekday())
+    first = today.replace(day=1)
+    span: tuple[datetime, datetime] | None = None
+    days = re.search(r"(?:最近|过去|近|last|past)\s*([0-9]+|[一两二三四五六七八九十])\s*(?:天|日|days?)", folded)
+    if days:
+        n = int(days.group(1)) if days.group(1).isdigit() else _CN_NUMBERS[days.group(1)]
+        span = (today - timedelta(days=n - 1), now + timedelta(seconds=1))
+    elif "前天" in folded:
+        span = (today - timedelta(days=2), today - timedelta(days=1))
+    elif "昨天" in folded or "yesterday" in folded:
+        span = (today - timedelta(days=1), today)
+    elif "今天" in folded or "today" in folded:
+        span = (today, today + timedelta(days=1))
+    elif re.search(r"上周|上个?星期|上个?礼拜|last week", folded):
+        span = (monday - timedelta(days=7), monday)
+    elif re.search(r"本周|这周|这个?星期|this week", folded):
+        span = (monday, monday + timedelta(days=7))
+    elif re.search(r"上个?月|last month", folded):
+        span = ((first - timedelta(days=1)).replace(day=1), first)
+    elif re.search(r"本月|这个?月|this month", folded):
+        span = (first, (first + timedelta(days=32)).replace(day=1))
+    elif re.search(r"最近|近来|这几天|recently|lately", folded):
+        span = (today - timedelta(days=6), now + timedelta(seconds=1))
+    if span is None:
+        return None
+    return span[0].astimezone(timezone.utc).isoformat(), span[1].astimezone(timezone.utc).isoformat()
 
 
 def truncate(text: str, limit: int) -> str:

@@ -21,9 +21,14 @@ from .index import LocalIndex
 from .model_gateway import ModelGateway, ModelGatewayBudgetError, ModelNotConfigured, load_prompt, redact_data, redact_text
 from .models import (
     ENTITY_TYPES,
+    EPISODE_STATUSES,
     RECALLABLE,
+    STEP_KINDS,
     CognitiveCommit,
     Entity,
+    EntityRelation,
+    Episode,
+    EpisodeStep,
     Epistemic,
     EventReceipt,
     Evidence,
@@ -46,7 +51,7 @@ POLICY_VERSION = "extract-v2"
 MEMORY_TYPES = {"decision", "convention", "preference", "fact", "experience", "event", "todo", "insight"}
 OP_LABELS = {"add": "新增", "update": "更新", "support": "确认", "supersede": "取代", "dispute": "存疑",
              "explicit": "记住", "revise": "修订", "deprecate": "弃用", "review": "待复核", "undo": "撤销",
-             "merge": "合并", "insight": "提炼", "expire": "过期", "keep": "保留"}
+             "merge": "合并", "insight": "提炼", "expire": "过期", "keep": "保留", "episode": "经历", "relation": "关系"}
 
 
 class CognitiveError(RuntimeError):
@@ -80,8 +85,10 @@ class Changes:
         self.items: dict[str, tuple[Memory, str]] = {}
         self.base_revisions: dict[str, int | None] = {}
         self.summary: Counter[str] = Counter()
-        # New or changed entities referenced by the memories above.
+        # New or changed entities referenced by the memories above, and episodes / entity relations.
         self.entities: dict[str, Entity] = {}
+        self.episodes: dict[str, Episode] = {}
+        self.relations: dict[str, EntityRelation] = {}
 
     def current(self, memory_id: str, fallback: Memory | None = None) -> Memory | None:
         if memory_id in self.items:
@@ -96,7 +103,7 @@ class Changes:
         self.summary[reason] += 1
 
     def __bool__(self) -> bool:
-        return bool(self.items)
+        return bool(self.items or self.episodes or self.relations)
 
 
 class Cognition:
@@ -250,12 +257,24 @@ class Cognition:
                 for m in known.values()
             ],
             "KNOWN_ENTITIES": [{"name": e.name, "type": e.type, "aliases": e.aliases} for e in linked[:30]],
+            "KNOWN_EPISODES": [
+                {"id": e.id, "title": e.title, "goal": e.goal, "status": e.status,
+                 "recent_steps": [f"{s.kind}: {s.text}" for s in e.steps[-3:]]}
+                for e in self._open_episodes(event)
+            ],
         }
         result = await self.gateway.generate_json("extract", load_prompt("extract", self.home), payload)
         proposals = result.get("memories", []) if isinstance(result, dict) else result
         if not isinstance(proposals, list):
             raise CognitiveError("extraction output must contain a memories list")
-        return self.apply_extraction(event, proposals, known, model_version, commit_id)
+        return self.apply_extraction(event, proposals, known, model_version, commit_id,
+                                     extra=result if isinstance(result, dict) else None)
+
+    def _open_episodes(self, event: SourceEvent, limit: int = 5) -> list[Episode]:
+        """Ongoing episodes this turn may continue: same space, newest first, this session's first."""
+        episodes = [e for e in self.index.episodes_in([event.space]) if e.status == "ongoing"]
+        episodes.sort(key=lambda e: (not any(s.agent_id == event.agent_id for s in e.steps[-1:]), -e.updated_at.timestamp()))
+        return episodes[:limit]
 
     def _evidence(self, event: SourceEvent, raw: Any) -> list[Evidence]:
         sources = {
@@ -274,12 +293,12 @@ class Cognition:
         return result[:3]
 
     def apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
-                         model_version: str, commit_id: str | None = None) -> CognitiveCommit:
+                         model_version: str, commit_id: str | None = None, extra: dict | None = None) -> CognitiveCommit:
         with self.repository.transaction():
-            return self._apply_extraction(event, proposals, known, model_version, commit_id)
+            return self._apply_extraction(event, proposals, known, model_version, commit_id, extra or {})
 
     def _apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
-                          model_version: str, commit_id: str | None) -> CognitiveCommit:
+                          model_version: str, commit_id: str | None, extra: dict) -> CognitiveCommit:
         changes = Changes(self.repository)
         for proposal in proposals[:12]:
             if not isinstance(proposal, dict):
@@ -340,6 +359,8 @@ class Cognition:
                 memory.relations.append(Relation(type="contradicts", target_id=old.id))
                 changes.put(old, "disputed")
             changes.put(memory, op)
+        self._apply_relations(event, extra.get("relations"), changes)
+        self._apply_episode(event, extra.get("episode"), changes)
         return self._commit(
             changes, kind="extract", actor=event.agent_id, event_refs=[event.key], commit_id=commit_id,
             model_version=model_version, sync_remote=event.privacy_mode == "normal",
@@ -387,6 +408,90 @@ class Cognition:
             ids.append(entity.id)
         return list(dict.fromkeys(ids))
 
+    def _apply_episode(self, event: SourceEvent, raw: Any, changes: Changes) -> None:
+        """Start an episode or add this turn as its next step. Each step needs a verbatim quote."""
+        if not isinstance(raw, dict) or str(raw.get("op") or "").lower() not in ("new", "continue"):
+            return
+        step = raw.get("step") if isinstance(raw.get("step"), dict) else {}
+        evidence = self._evidence(event, [{"role": step.get("role", "user"), "quote": step.get("quote", "")}])
+        text = _norm(str(step.get("text") or ""))[:300]
+        if not evidence or not text:
+            return
+        private = event.privacy_mode != "normal"
+        target = None
+        target_id = raw.get("target_id")
+        if str(raw.get("op")).lower() == "continue" and isinstance(target_id, str):
+            target = changes.episodes.get(target_id) or self.repository.get_episode(target_id)
+            # A private turn never adds its words to an episode that is shared.
+            if target is None or target.space != event.space or target.status != "ongoing" or (private and target.sync_remote):
+                target = None
+        if target is None:
+            title = _norm(str(raw.get("title") or ""))[:80] or truncate(text, 40)
+            episode_id = stable_id("ep", event.space, event.session_id, title)
+            target = changes.episodes.get(episode_id) or self.repository.get_episode(episode_id)
+        if target is None:
+            previous = [e for e in self.index.episodes_in([event.space]) if e.status != "deprecated"]
+            episode = Episode(
+                id=episode_id, title=title, goal=_norm(str(raw.get("goal") or ""))[:300],
+                space=event.space, project_id=event.project_id, source_agent=event.agent_id, sync_remote=not private,
+                started_at=event.occurred_at, follows=max(previous, key=lambda e: e.started_at).id if previous else "",
+            )
+        else:
+            episode = target.model_copy(deep=True)
+        if event.event_id not in episode.event_ids():
+            kind = str(step.get("kind") or "note").lower()
+            episode.steps.append(EpisodeStep(order=len(episode.steps) + 1, kind=kind if kind in STEP_KINDS else "note",
+                                             text=text, event_id=event.event_id, revision=event.revision,
+                                             quote=evidence[0].quote, agent_id=event.agent_id, at=event.occurred_at))
+        status = str(raw.get("status") or "").lower()
+        if status in EPISODE_STATUSES and status != "deprecated":
+            episode.status = status
+        if _norm(str(raw.get("outcome") or "")):
+            episode.outcome = _norm(str(raw["outcome"]))[:300]
+        learned = [m for m, _ in changes.items.values() if m.space == episode.space and m.status in RECALLABLE]
+        episode.memory_ids = list(dict.fromkeys([*episode.memory_ids, *(m.id for m in learned)]))
+        episode.entities = list(dict.fromkeys([*episode.entities, *(e for m in learned for e in m.entities)]))
+        episode.updated_at = utcnow()
+        changes.episodes[episode.id] = episode
+
+    def _entity_named(self, name: Any, space: str, changes: Changes) -> Entity | None:
+        key = normalize(str(name or ""))
+        if not linkable(key):
+            return None
+        staged = [e for e in changes.entities.values() if key in {normalize(n) for n in e.names()}]
+        found = staged or self.index.find_entities([key], list(dict.fromkeys([space, "user/shared"])))
+        return sorted(found, key=lambda e: e.space != space)[0] if found else None
+
+    def _apply_relations(self, event: SourceEvent, raw: Any, changes: Changes) -> None:
+        """subject —predicate→ object between entities named in this turn; a replaced relation is ended, not deleted."""
+        today = event.occurred_at.date().isoformat()
+        for item in (raw if isinstance(raw, list) else [])[:6]:
+            if not isinstance(item, dict):
+                continue
+            subject = self._entity_named(item.get("subject"), event.space, changes)
+            obj = self._entity_named(item.get("object"), event.space, changes)
+            predicate = _norm(str(item.get("predicate") or ""))[:40]
+            evidence = self._evidence(event, [{"role": item.get("role", "user"), "quote": item.get("quote", "")}])
+            if not subject or not obj or subject.id == obj.id or not predicate or not evidence:
+                continue
+            space = subject.space if subject.space == obj.space else event.space
+            relation_id = stable_id("rel", space, subject.id, normalize(predicate), obj.id)
+            relation = changes.relations.get(relation_id) or self.repository.get_relation(relation_id)
+            relation = relation.model_copy(deep=True) if relation else EntityRelation(
+                id=relation_id, subject=subject.id, predicate=predicate, object=obj.id, space=space, valid_from=today,
+                source_agent=event.agent_id, sync_remote=event.privacy_mode == "normal")
+            relation.status, relation.valid_to, relation.updated_at = "active", "", utcnow()
+            self._merge_evidence(relation, evidence)
+            if item.get("replaces_previous"):
+                # "李娜 负责 首页" replaces "张伟 负责 首页"; "支付服务 依赖 Stripe" replaces "支付服务 依赖 Polar".
+                for other in self.index.relations_in([space]) + list(changes.relations.values()):
+                    if (normalize(other.predicate) == normalize(predicate) and other.id != relation.id and other.status == "active"
+                            and (other.subject == subject.id) != (other.object == obj.id)):
+                        ended = (changes.relations.get(other.id) or other).model_copy(deep=True)
+                        ended.status, ended.valid_to, ended.updated_at = "ended", today, utcnow()
+                        changes.relations[ended.id] = ended
+            changes.relations[relation.id] = relation
+
     @staticmethod
     def _confidence(proposal: dict) -> float:
         value = proposal.get("confidence", 0.8)
@@ -427,6 +532,8 @@ class Cognition:
             model_version=model_version,
             sync_remote=event.privacy_mode != "local_only",
             is_temporary=bool(proposal.get("is_temporary")),
+            # When it was said, not when the background worker got to it: timelines and "上周" depend on it.
+            created_at=event.occurred_at,
         )
 
     # ================================================================== commit plumbing
@@ -478,6 +585,12 @@ class Cognition:
         for entity in changes.entities.values():
             entity.updated_at = utcnow()
             self.repository.put_entity(entity)
+        for episode in changes.episodes.values():
+            self.repository.put_episode(episode)
+            changes.summary["episode"] += 1
+        for relation in changes.relations.values():
+            self.repository.put_relation(relation)
+            changes.summary["relation"] += 1
         for memory, why in changes.items.values():
             current = self.repository.get_memory(memory.id)
             memory.revision = current.revision + 1 if current else 1
@@ -500,8 +613,10 @@ class Cognition:
         commit = CognitiveCommit(
             id=commit_id or stable_id("cog", kind, actor, iso_now(), *sorted(changes.items)),
             kind=kind, event_refs=event_refs, memory_ids=list(changes.items), revision_ids=[r.id for r in revisions],
+            episode_ids=list(changes.episodes), relation_ids=list(changes.relations),
             summary=summary, actor=actor, model_version=model_version,
-            sync_remote=sync_remote and all(memory.sync_remote for memory, _ in changes.items.values()),
+            sync_remote=sync_remote and all(memory.sync_remote for memory, _ in changes.items.values())
+            and all(doc.sync_remote for doc in [*changes.episodes.values(), *changes.relations.values()]),
         )
         self.repository.put_commit(commit)
         if not changes and kind == "extract":
@@ -520,6 +635,10 @@ class Cognition:
             self.index.upsert_entity(entity)
         for memory, _ in changes.items.values():
             self.index.upsert_memory(memory)
+        for episode in changes.episodes.values():
+            self.index.upsert_episode(episode)
+        for relation in changes.relations.values():
+            self.index.upsert_relation(relation)
         for key in event_refs:
             self.index.mark_event_processed(key)
         self.index.set_watermark(commit.repository_head)
@@ -623,6 +742,20 @@ class Cognition:
                 changes.put(updated, "deprecate")
                 fully.append(memory.id)
         self._cascade(changes, fully)
+        for episode in self.index.episodes_in(None):
+            if event_id in episode.event_ids() and episode.status != "deprecated":
+                updated = episode.model_copy(deep=True)
+                updated.steps = [s for s in updated.steps if s.event_id not in gone]
+                if not updated.steps:
+                    updated.status = "deprecated"
+                changes.episodes[updated.id] = updated
+        for relation in self.index.relations_in(None):
+            if relation.status != "deprecated" and any(e.event_id == event_id for e in relation.evidence):
+                updated = relation.model_copy(deep=True)
+                updated.evidence = [e for e in updated.evidence if e.event_id not in gone]
+                if not updated.evidence:
+                    updated.status = "deprecated"
+                changes.relations[updated.id] = updated
         return self._commit(changes, kind="revise", actor=actor, reason=reason,
                             sync_remote=event.privacy_mode == "normal")[1]
 
@@ -640,7 +773,8 @@ class Cognition:
                 if dependent is None or dependent.status not in RECALLABLE:
                     continue
                 alive = [s for s in dependent.derived_from
-                         if (m := changes.current(s)) is not None and m.status in RECALLABLE]
+                         if ((m := changes.current(s)) is not None and m.status in RECALLABLE)
+                         or ((e := changes.episodes.get(s) or self.repository.get_episode(s)) is not None and e.status != "deprecated")]
                 updated = dependent.model_copy(deep=True)
                 if alive:
                     updated.status, updated.status_reason = MemoryStatus.review, f"来源 {source_id} 被弃用"
@@ -679,9 +813,17 @@ class Cognition:
             if memory.source_agent == actor and memory.layer == "core" and memory.status != MemoryStatus.review:
                 continue
             by_space.setdefault((memory.space, memory.sync_remote), {})[memory.id] = memory
+        # Finished processes are a source of experience too.
+        finished: dict[tuple[str, bool], dict[str, Episode]] = {}
+        for episode in self.index.episodes_in(None):
+            if (episode.status in ("succeeded", "failed", "abandoned") and episode.updated_at.isoformat() > since
+                    and (local_model or episode.sync_remote)):
+                finished.setdefault((episode.space, episode.sync_remote), {})[episode.id] = episode
+                by_space.setdefault((episode.space, episode.sync_remote), {})
         changes = Changes(self.repository)
         spaces_done = 0
         for (space, sync_remote), memories in by_space.items():
+            episodes = finished.get((space, sync_remote), {})
             batch = list(memories.values())[-settings["max_memories"]:]
             pool: dict[str, Memory] = {m.id: m for m in batch}
             for memory in batch:
@@ -689,7 +831,7 @@ class Cognition:
                 for hit in self.recaller.search(memory.searchable_text(), [space], limit=settings["related_k"], vector=vector):
                     if hit.memory.sync_remote == sync_remote:
                         pool.setdefault(hit.memory.id, hit.memory)
-            if len(pool) < 2 and not any(m.status == MemoryStatus.review for m in pool.values()):
+            if len(pool) < 2 and not episodes and not any(m.status == MemoryStatus.review for m in pool.values()):
                 continue
             project = self.repository.get_project(space.removeprefix("project/")) if space.startswith("project/") else None
             payload = {
@@ -701,10 +843,15 @@ class Cognition:
                      "evidence_count": len(m.evidence)}
                     for m in list(pool.values())[:100]
                 ],
+                "EPISODES": [
+                    {"id": e.id, "title": e.title, "goal": e.goal, "status": e.status, "outcome": e.outcome,
+                     "steps": [f"{s.kind}: {s.text}" for s in e.steps[:20]]}
+                    for e in list(episodes.values())[:20]
+                ],
             }
             result = await self.gateway.generate_json("consolidate", load_prompt("consolidate", self.home), payload)
             if isinstance(result, dict):
-                self._apply_consolidation(changes, result, pool, space, actor)
+                self._apply_consolidation(changes, result, pool, space, actor, episodes)
             spaces_done += 1
         commit = None
         if changes:
@@ -714,7 +861,9 @@ class Cognition:
         self.runtime.set_config("last_consolidated_at", iso_now())
         return {"status": "ok", "spaces": spaces_done, "summary": dict(changes.summary), "commit": commit.id if commit else None}
 
-    def _apply_consolidation(self, changes: Changes, result: dict, pool: dict[str, Memory], space: str, actor: str) -> None:
+    def _apply_consolidation(self, changes: Changes, result: dict, pool: dict[str, Memory], space: str, actor: str,
+                             episodes: dict[str, Episode] | None = None) -> None:
+        episodes = episodes or {}
         def get(memory_id: Any) -> Memory | None:
             if not isinstance(memory_id, str) or memory_id not in pool:
                 return None
@@ -743,21 +892,27 @@ class Cognition:
         for insight in result.get("insights") or []:
             if not isinstance(insight, dict):
                 continue
-            sources = [m for i in insight.get("derived_from") or [] if (m := get(i)) is not None and m.status in RECALLABLE]
+            derived = insight.get("derived_from") or []
+            sources = [m for i in derived if (m := get(i)) is not None and m.status in RECALLABLE]
+            processes = [episodes[i] for i in derived if isinstance(i, str) and i in episodes]
             content = _norm(str(insight.get("content") or ""))
-            if len(sources) < 2 or not content:
+            # Several memories, or one finished process, can teach something.
+            if len(sources) + 2 * len(processes) < 2 or not content:
                 continue
             memory_type = str(insight.get("type") or "insight").lower()
             memory_type = memory_type if memory_type in MEMORY_TYPES else "insight"
+            level = 1 + max([max(s.level, 1 if s.layer == "core" else 0) for s in sources] or [0])
             memory = Memory(
-                id=memory_id_for(space, content), type=memory_type, content=content, space=space, project_id=sources[0].project_id, layer="core",
+                id=memory_id_for(space, content), type=memory_type, content=content, space=space, layer="core", level=level,
+                project_id=sources[0].project_id if sources else processes[0].project_id,
                 epistemic=Epistemic.inferred, confidence=self._confidence(insight),
                 conditions=_norm(str(insight.get("conditions") or ""))[:300],
-                derived_from=[s.id for s in sources],
-                entities=list(dict.fromkeys(e for s in sources for e in s.entities)),
-                evidence=[Evidence(event_id=s.id, role="memory", quote=truncate(s.content, 200)) for s in sources[:6]],
+                derived_from=[s.id for s in sources] + [p.id for p in processes],
+                entities=list(dict.fromkeys([*(e for s in sources for e in s.entities), *(e for p in processes for e in p.entities)])),
+                evidence=[Evidence(event_id=s.id, role="memory", quote=truncate(s.content, 200)) for s in sources[:6]]
+                + [Evidence(event_id=p.id, role="memory", quote=truncate(f"{p.title}：{p.outcome}", 200)) for p in processes[:3]],
                 keywords=[str(k)[:40] for k in insight.get("keywords") or [] if k][:12] if isinstance(insight.get("keywords"), list) else [],
-                source_agent=actor, sync_remote=all(s.sync_remote for s in sources),
+                source_agent=actor, sync_remote=all(s.sync_remote for s in [*sources, *processes]),
             )
             if changes.current(memory.id) is None:
                 changes.put(memory, "insight")

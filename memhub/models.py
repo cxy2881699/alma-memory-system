@@ -123,6 +123,8 @@ class Memory(BaseModel):
     status_reason: str = ""
     # "memory" comes from one conversation; "core" is consolidated from several memories.
     layer: Literal["memory", "core"] = "memory"
+    # Consolidation depth: 0 for memories, 1 for insights from memories, 2 for insights from insights, ...
+    level: int = Field(default=0, ge=0)
     epistemic: Epistemic = Epistemic.explicit
     confidence: float = Field(default=0.9, ge=0, le=1)
     conditions: str = ""
@@ -171,6 +173,70 @@ class Entity(BaseModel):
         return [self.name, *self.aliases]
 
 
+STEP_KINDS = ("goal", "attempt", "obstacle", "decision", "result", "note")
+EPISODE_STATUSES = ("ongoing", "succeeded", "failed", "abandoned", "deprecated")
+
+
+class EpisodeStep(BaseModel):
+    order: int
+    kind: str = "note"
+    text: str
+    event_id: str
+    revision: int = 1
+    quote: str = ""
+    agent_id: str = ""
+    at: datetime = Field(default_factory=utcnow)
+
+
+class Episode(BaseModel):
+    """A process over several turns: a goal, ordered steps backed by verbatim quotes, and an outcome."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    title: str
+    goal: str = ""
+    status: str = "ongoing"
+    outcome: str = ""
+    space: str = "user/shared"
+    project_id: str = ""
+    steps: list[EpisodeStep] = Field(default_factory=list)
+    entities: list[str] = Field(default_factory=list)
+    memory_ids: list[str] = Field(default_factory=list)
+    # The episode that came before this one in the same space: a timeline of processes.
+    follows: str = ""
+    source_agent: str
+    sync_remote: bool = True
+    started_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+    def searchable_text(self) -> str:
+        return " ".join([self.title, self.goal, self.outcome, *(s.text for s in self.steps)])
+
+    def event_ids(self) -> set[str]:
+        return {s.event_id for s in self.steps}
+
+
+class EntityRelation(BaseModel):
+    """subject —predicate→ object between two entities, valid over a period of time."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: str
+    subject: str
+    predicate: str
+    object: str
+    space: str = "user/shared"
+    status: Literal["active", "ended", "deprecated"] = "active"
+    valid_from: str = ""
+    valid_to: str = ""
+    evidence: list[Evidence] = Field(default_factory=list)
+    source_agent: str
+    sync_remote: bool = True
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
 class MemoryRevision(BaseModel):
     id: str
     memory_id: str
@@ -189,6 +255,8 @@ class CognitiveCommit(BaseModel):
     event_refs: list[str] = Field(default_factory=list)
     memory_ids: list[str] = Field(default_factory=list)
     revision_ids: list[str] = Field(default_factory=list)
+    episode_ids: list[str] = Field(default_factory=list)
+    relation_ids: list[str] = Field(default_factory=list)
     summary: dict[str, int] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utcnow)
     actor: str = ""

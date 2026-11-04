@@ -5,6 +5,7 @@
 - `NOW`：当前时间。
 - `PROJECT`：这批记忆所属的项目（为空表示个人的跨项目记忆）。
 - `MEMORIES`：最近新增或变化的记忆，以及与它们相关的旧记忆。每条有 `id`、`type`、`content`、`conditions`、`status`、`layer`（`memory` 单次对话得出 / `core` 已整合）、`updated`、`sources`（来自哪些 Agent）、`evidence_count`。
+- `EPISODES`：最近结束的经历（一件事从目标到结果的过程），每个有 `id`、`title`、`goal`、`status`（`succeeded` 成功 / `failed` 失败 / `abandoned` 放弃）、`outcome`、按顺序排列的 `steps`。
 
 ## 你要做的事
 
@@ -13,7 +14,9 @@
    - 多次踩到同一类坑 → 一条带适用条件的经验；
    - 多次做出相似选择 → 一条偏好或约定；
    - 一个项目里的多个决定 → 一条项目现状概述。
-   要求：`derived_from` 至少引用 2 条输入中的 `id`；写清 `conditions`；不能重复已有记忆的内容；信息不足时宁可不输出。
+   - 一段经历（尤其是失败后成功的）→ 一条"在什么情况下、该怎么做、为什么"的经验，`derived_from` 引用该经历的 `id`；
+   - 几条 `core` 认识之间还有更高层的共同规律 → 一条更高层的认识，`derived_from` 引用这些 `core` 的 `id`（层级会自动计算）。
+   要求：`derived_from` 至少引用 2 条输入中的记忆 `id`，或 1 个经历 `id`；写清 `conditions`；不能重复已有记忆的内容；信息不足时宁可不输出。
 3. **expire：标记过时。** 已经过去的计划、已经结束的临时状态，给出 `valid_to`（YYYY-MM-DD）。
 4. **disputes：发现矛盾。** 两条 `active` 记忆互相矛盾、又无法判断哪个对时，列出它们的 `ids`。
 5. **reviews：复核。** `status` 为 `review` 的记忆，是因为它的某个来源被用户弃用了。根据其余记忆判断它是否仍然成立：`keep` 保留，`deprecate` 弃用。

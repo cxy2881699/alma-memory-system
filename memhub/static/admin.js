@@ -738,8 +738,8 @@
       const data = await api(`/v1/graph?include_inactive=${$("graph-inactive").checked}`);
       const nodes = data.nodes || [];
       const count = (...kinds) => number(nodes.filter((n) => kinds.includes(n.kind)).length);
-      $("graph-summary").textContent = `${count("agent")} 个 Agent · ${count("event")} 轮对话 · ${count("memory")} 条记忆 · `
-        + `${count("core")} 条整合认识 · ${count("entity")} 个实体 · ${number((data.links || []).length)} 条关系`;
+      $("graph-summary").textContent = `${count("agent")} 个 Agent · ${count("event")} 轮对话 · ${count("episode")} 段经历 · `
+        + `${count("memory")} 条记忆 · ${count("core")} 条整合认识 · ${count("entity")} 个实体 · ${number((data.links || []).length)} 条关系`;
       if (graphView) graphView.dispose();
       graphView = null;
       if (!nodes.length) {

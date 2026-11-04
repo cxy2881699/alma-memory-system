@@ -83,6 +83,33 @@ async def test_entities_and_vectors_in_neo4j(graph_hub):
     assert hub.embed_backfill() == 0 and len(calls) == before and hub.index.vector_count() == 1
 
 
+def test_episodes_relations_and_timeline_live_in_the_graph(graph_hub):
+    from test_structure import say
+
+    hub = graph_hub
+    a = hub.register_agent("claude-code", "claude")["agent_id"]
+    say(hub, a, 1, "首页由张伟负责，开始首页改版", [("张伟负责首页", "首页由张伟负责", ["张伟", "首页"])],
+        {"op": "new", "title": "首页改版", "step": {"kind": "goal", "text": "开始首页改版", "quote": "开始首页改版"}},
+        [("张伟", "负责", "首页", False, "首页由张伟负责")])
+    episode = hub.repository.list_episodes()[0]
+    say(hub, a, 2, "首页改版上线了", episode={"op": "continue", "target_id": episode.id, "status": "succeeded",
+        "step": {"kind": "result", "text": "上线", "quote": "首页改版上线了"}})
+    say(hub, a, 3, "下一个任务：首页性能优化", episode={"op": "new", "title": "首页性能优化",
+        "step": {"kind": "goal", "text": "优化性能", "quote": "首页性能优化"}})
+
+    def count(query):
+        return hub.index._run(query)[0]["n"]
+
+    for _ in range(2):  # incremental writes, then a full rebuild from Git
+        assert count("MATCH (:Episode)-[r:INCLUDES]->(:Event) RETURN count(r) AS n") == 3
+        assert count("MATCH (:Episode)-[r:LEARNED]->(:Memory) RETURN count(r) AS n") == 1
+        assert count("MATCH (:Episode)-[r:PRECEDES]->(:Episode) RETURN count(r) AS n") == 1
+        assert count("MATCH (:Entity)-[r:RELATES {predicate: '负责'}]->(:Entity) RETURN count(r) AS n") == 1
+        assert count("MATCH (:Event)-[r:NEXT]->(:Event) RETURN count(r) AS n") == 2
+        hub.rebuild()
+    assert "[经历·已解决] 首页改版" in hub.hook_recall(a, "s9", "首页改版当时怎么做的")["context"]
+
+
 def test_lagging_graph_catches_up_from_git(graph_hub):
     hub = graph_hub
     a = hub.register_agent("claude-code", "claude")["agent_id"]

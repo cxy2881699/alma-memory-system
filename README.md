@@ -48,8 +48,10 @@ Individual developers and hobbyists who use more than one AI coding agent, or us
 
 **Remembers correctly, not just more**
 - Write-time understanding: each turn is compared with the related memories found by graph, vector and full-text search, and the model chooses *add / confirm / update / supersede / dispute*. Every memory carries a verbatim quote as evidence; inferences must state their conditions.
-- Entities: memories are linked to the people, projects, modules and tools they are about, so asking about "Polar" brings back the decisions and incidents around Polar even when the words differ.
-- Nightly "sleep": merge duplicates, distill cross-session insights, expire finished plans, flag contradictions, review memories whose sources were deprecated.
+- Entities and relations: memories are linked to the people, projects, modules and tools they are about, and entities to each other ("Zhang owns the homepage", "payments depend on Polar") with validity dates; a changed relation is ended, not deleted. Asking about "Polar" brings back the decisions and incidents around it even when the words differ.
+- Episodes (process memory): debugging a bug, shipping a release, a storyline — things that span many turns and even several agents are kept as an episode with a goal, ordered steps (each backed by a verbatim quote) and an outcome, so the next agent gets the whole story, not loose conclusions.
+- Time: turns of a session are chained in order, and questions like "what did we do last week" recall that period.
+- Nightly "sleep": merge duplicates, distill cross-session insights (also from finished episodes, and higher-level insights from insights), expire finished plans, flag contradictions, review memories whose sources were deprecated.
 - Deprecate, never delete: deprecating a source deprecates or flags everything derived from it along the provenance chain; any change can be undone.
 
 **Local, fast, inspectable**
@@ -71,7 +73,7 @@ Open <http://127.0.0.1:8787/admin> (or `mem ui`). It only accepts requests from 
 | Overview | Memories, connected agents, pending jobs, model usage and tokens; Neo4j state (entities, vectors, caught up with Git or not); sync state |
 | Memories | Search; open a memory to see its evidence, the original turns, the entities it is about, every version; correct, deprecate or undo |
 | Activity | **Conversations** each agent uploaded (filter by agent; when each agent last captured and recalled), **Extractions** — what every cognitive commit added, confirmed, updated or superseded, **Recalls** — which memories were injected into which agent for which question |
-| Graph | A layered 3D memory map (three.js with bloom): agents → raw turns → memories and entities → consolidated insights, bottom to top, with light flowing along capture → extraction → consolidation. Click any node to light up its full provenance, explained in plain sentences ("extracted by … from the conversation on …, about …, consolidated into …"); "Replay" shows your memory growing over time. For a game it shows characters and storylines, for a companion how its understanding of you formed, for project work how decisions, todos and people connect |
+| Graph | A 3D memory map (three.js with bloom) with three views that morph into each other: **layered** (agents → raw turns → episodes → memories and entities → insights per level, light flowing along extraction), **timeline** (one lane per agent, turns as beads, episodes as bands over their steps) and **entities** (the network of people, projects and modules with labelled relations). Click any node to light up its provenance, explained in plain sentences; "Replay" shows your memory growing. For a game it shows characters and storylines, for a companion how its understanding of you formed, for project work decisions, owners and progress |
 | Tasks & sync | Extraction queue and errors; sync now; rebuild Neo4j from Git |
 | Agents | Connected agents; credentials for your own agent |
 | Settings | Every external connection in one place, each with a test: LLM and embeddings (one-click presets or any OpenAI-compatible service, per purpose), the GitHub memory repository (address, connectivity test, sync now), and Neo4j (status, start, connect an existing instance and switch without restarting) |
@@ -294,6 +296,8 @@ events/<agent@device>/<session>/   raw turns (never rewritten)
 memories/                          current memories
 revisions/<memory-id>/             every version of every memory
 entities/                          people, projects, modules, tools (graph nodes)
+episodes/                          processes: goal, ordered steps, outcome
+relations/                         relations between entities, with validity dates
 commits/                           cognitive commit records
 deprecations/                      deprecated sources
 projects/  agents/                 project and agent identities (never tokens)
@@ -340,7 +344,7 @@ Call `POST /v1/hook/recall` before each turn and `POST /v1/turns` after it. See 
 
 Personal open-source alpha (0.3). Tested end to end with Claude Code and Codex on macOS.
 
-Next: finer entity disambiguation (activation and co-occurrence), relations between entities with validity periods, a graph view in the console, image memories, and lessons learned automatically from corrections.
+Next: finer entity disambiguation (activation and co-occurrence), image memories, lessons learned automatically from corrections, and paged loading of very large graphs.
 
 Neo4j Community is GPLv3 and is not bundled; the installer downloads it on your machine.
 

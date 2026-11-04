@@ -8,6 +8,7 @@
 - `TURN`：本轮对话，包含 `user`（用户原话）、`assistant`（Agent 的回复）、`tools`（工具调用摘要）。
 - `KNOWN_MEMORIES`：与本轮相关的已有记忆，每条有 `id`、`type`、`content`、`conditions`、`status`。
 - `KNOWN_ENTITIES`：本轮提到的已有实体（人、项目、模块、工具等），每个有 `name`、`type`、`aliases`。
+- `KNOWN_EPISODES`：同一项目里正在进行的经历（一件跨越多轮对话的事），每个有 `id`、`title`、`goal`、`status`、`recent_steps`。
 
 ## 什么值得记住
 
@@ -48,6 +49,18 @@
 - `keywords`：3～8 个以后可能用来找到它的词，包括同义词、英文名、缩写。
 - `entities`：这条记忆涉及的具体对象，最多 8 个。`name` 必须是本轮原文里出现过的写法；如果它就是 `KNOWN_ENTITIES` 里的某个实体，用那个实体的 `name`，本轮的其他叫法放进 `aliases`。`type` 取 `person`（人）、`project`（项目）、`component`（模块、服务、文件、接口、数据表）、`tool`（工具、库、平台）、`organization`（公司、团队）、`concept`（概念、流程）、`place`、`other`。用户本人、"项目""代码"这类泛称不算实体。
 
+## 经历：一件事的过程
+
+很多工作不是一轮说完的：排查一个 bug、完成一次发布、推进一个需求、一段剧情、一次谈心。用 `episode` 记录这一轮在这件事里处于哪一步：
+
+- `op`：`new` 开始一件新的事；`continue` 这一轮是 `KNOWN_EPISODES` 中某件事的下一步（填 `target_id`）；`none` 这一轮不属于任何值得记录的过程（大多数闲聊、一次性问答）。
+- `step`：这一步做了什么。`kind` 取 `goal`（明确目标）、`attempt`（尝试）、`obstacle`（遇到问题）、`decision`（做出决定）、`result`（得到结果）、`note`（其他）。`quote` 是这一步在原文中逐字存在的依据。
+- `status`：这件事现在的状态，`ongoing` 进行中、`succeeded` 已解决、`failed` 失败、`abandoned` 放弃；结束时写 `outcome`（结果与原因）。
+
+## 实体之间的关系
+
+当本轮明确说出两个实体之间的稳定关系时，用 `relations` 记录"主语—谓语—宾语"，例如"张伟 负责 首页""支付服务 依赖 Polar""小雨 是 用户 的妹妹"。主语和宾语必须是本轮 `entities` 或 `KNOWN_ENTITIES` 中的名称；谓语用简短的动词短语；`quote` 是逐字依据。关系变了（例如负责人换人）时，新关系写 `replaces_previous: true`，旧关系会自动结束而不是删除。
+
 ## 输出格式
 
 只输出一个 JSON 对象：
@@ -70,6 +83,11 @@
       "entities": [{"name": "Polar", "type": "tool", "aliases": [], "description": "一句话说明"}],
       "evidence": [{"role": "user", "quote": "逐字原文"}]
     }
-  ]
+  ],
+  "episode": {"op": "new | continue | none", "target_id": "continue 时填写", "title": "简短标题", "goal": "目标",
+              "step": {"kind": "attempt", "text": "这一步做了什么", "role": "user", "quote": "逐字原文"},
+              "status": "ongoing | succeeded | failed | abandoned", "outcome": ""},
+  "relations": [{"subject": "实体名", "predicate": "负责", "object": "实体名", "replaces_previous": false,
+                 "role": "user", "quote": "逐字原文"}]
 }
 ```

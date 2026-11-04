@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .entities import normalize
-from .models import Entity, Memory, SourceEvent, iso_now
+from .models import Entity, EntityRelation, Episode, Memory, SourceEvent, iso_now
 from .repository import GitMemoryRepository
 from .text import fts_query, terms
 
@@ -18,7 +18,7 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 
 def _marks(values: Iterable[Any]) -> str:
@@ -87,7 +87,7 @@ class LocalIndex:
             "CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             """CREATE TABLE IF NOT EXISTS memories(
                  id TEXT PRIMARY KEY, space TEXT NOT NULL, status TEXT NOT NULL, layer TEXT NOT NULL,
-                 updated_at TEXT NOT NULL, terms TEXT NOT NULL, json TEXT NOT NULL)""",
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, terms TEXT NOT NULL, json TEXT NOT NULL)""",
             "CREATE INDEX IF NOT EXISTS memories_space_status ON memories(space,status)",
             """CREATE TABLE IF NOT EXISTS relations(
                  source_id TEXT NOT NULL, target_id TEXT NOT NULL, type TEXT NOT NULL,
@@ -98,6 +98,8 @@ class LocalIndex:
             """CREATE TABLE IF NOT EXISTS about(
                  memory_id TEXT NOT NULL, entity_id TEXT NOT NULL, PRIMARY KEY(memory_id,entity_id))""",
             "CREATE INDEX IF NOT EXISTS about_entity ON about(entity_id)",
+            "CREATE TABLE IF NOT EXISTS episodes(id TEXT PRIMARY KEY, space TEXT NOT NULL, json TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS entity_relations(id TEXT PRIMARY KEY, space TEXT NOT NULL, json TEXT NOT NULL)",
             """CREATE TABLE IF NOT EXISTS events(
                  key TEXT PRIMARY KEY, event_id TEXT NOT NULL, revision INTEGER NOT NULL,
                  agent_id TEXT NOT NULL, session_id TEXT NOT NULL, turn_index INTEGER NOT NULL,
@@ -115,7 +117,8 @@ class LocalIndex:
             self.fts = False
 
     def _drop_schema(self) -> None:
-        for table in ("memory_fts", "event_fts", "relations", "about", "entities", "events", "memories", "metadata"):
+        for table in ("memory_fts", "event_fts", "relations", "about", "entities", "episodes", "entity_relations", "events",
+                      "memories", "metadata"):
             self.db.execute(f"DROP TABLE IF EXISTS {table}")
 
     # ------------------------------------------------------------------ metadata
@@ -157,7 +160,49 @@ class LocalIndex:
                 self._upsert_entity(entity)
             for memory in memories:
                 self._upsert_memory(memory)
+            for episode in repository.list_episodes():
+                self._upsert_doc("episodes", episode)
+            for relation in repository.list_relations():
+                self._upsert_doc("entity_relations", relation)
         return generation
+
+    # ------------------------------------------------------------------ episodes and entity relations
+    def _upsert_doc(self, table: str, doc) -> None:
+        self.db.execute(f"INSERT INTO {table}(id,space,json) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                        "space=excluded.space,json=excluded.json", (doc.id, doc.space, _json(doc.model_dump(mode="json"))))
+
+    def _docs(self, table: str, model, spaces: list[str] | None) -> list:
+        if spaces == []:
+            return []
+        sql, params = f"SELECT json FROM {table}", []
+        if spaces is not None:
+            sql += f" WHERE space IN ({_marks(spaces)})"
+            params = spaces
+        with self._lock:
+            return [model.model_validate_json(r["json"]) for r in self.db.execute(sql, params).fetchall()]
+
+    def upsert_episode(self, episode: Episode) -> None:
+        with self._lock, self.db:
+            self._upsert_doc("episodes", episode)
+
+    def upsert_relation(self, relation: EntityRelation) -> None:
+        with self._lock, self.db:
+            self._upsert_doc("entity_relations", relation)
+
+    def episodes_in(self, spaces: list[str] | None) -> list[Episode]:
+        return self._docs("episodes", Episode, spaces)
+
+    def relations_in(self, spaces: list[str] | None) -> list[EntityRelation]:
+        return self._docs("entity_relations", EntityRelation, spaces)
+
+    def memories_in_range(self, start: str, end: str, spaces: list[str], statuses: list[str]) -> list[Memory]:
+        if not spaces or not statuses:
+            return []
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT json FROM memories WHERE created_at>=? AND created_at<? AND space IN ({_marks(spaces)}) "
+                f"AND status IN ({_marks(statuses)}) ORDER BY created_at", [start, end, *spaces, *statuses]).fetchall()
+        return [Memory.model_validate_json(r["json"]) for r in rows]
 
     # ------------------------------------------------------------------ entities
     def _upsert_entity(self, entity: Entity) -> None:
@@ -201,10 +246,10 @@ class LocalIndex:
     def _upsert_memory(self, memory: Memory) -> None:
         memory_terms = terms(memory.searchable_text())
         self.db.execute(
-            """INSERT INTO memories(id,space,status,layer,updated_at,terms,json) VALUES(?,?,?,?,?,?,?)
+            """INSERT INTO memories(id,space,status,layer,created_at,updated_at,terms,json) VALUES(?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET space=excluded.space,status=excluded.status,layer=excluded.layer,
-                 updated_at=excluded.updated_at,terms=excluded.terms,json=excluded.json""",
-            (memory.id, memory.space, memory.status.value, memory.layer, memory.updated_at.isoformat(),
+                 created_at=excluded.created_at,updated_at=excluded.updated_at,terms=excluded.terms,json=excluded.json""",
+            (memory.id, memory.space, memory.status.value, memory.layer, memory.created_at.isoformat(), memory.updated_at.isoformat(),
              _json(memory_terms), _json(memory.model_dump(mode="json"))),
         )
         if self.fts:
