@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'">
+  <title>Alma 记忆系统 · 本地控制台</title>
+  <style>
+    :root {
+      --bg: #f4f6f3;
+      --surface: #ffffff;
+      --surface-soft: #f8faf8;
+      --ink: #1e2923;
+      --muted: #657169;
+      --line: #dfe5df;
+      --accent: #216e4b;
+      --accent-dark: #175239;
+      --accent-soft: #e7f2eb;
+      --warning: #8a5a12;
+      --warning-soft: #fff5df;
+      --danger: #a13c38;
+      --danger-soft: #fff0ee;
+      --info: #365f86;
+      --info-soft: #edf4fa;
+      --radius: 14px;
+      --shadow: 0 5px 22px rgba(30, 41, 35, .06);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: var(--bg); color: var(--ink); line-height: 1.6; }
+    button, input, select, textarea { font: inherit; }
+    button, select { cursor: pointer; }
+    button:disabled, select:disabled, input:disabled, textarea:disabled { cursor: not-allowed; opacity: .6; }
+    a { color: var(--accent); }
+    code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    pre {
+      margin: 0;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #f6f8f6;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .shell { width: min(1180px, calc(100% - 40px)); margin: 0 auto; }
+    .topbar { padding: 30px 0 18px; }
+    .brand-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      display: grid; place-items: center; width: 42px; height: 42px;
+      border-radius: 12px; background: var(--accent); color: white;
+      font-weight: 750; letter-spacing: -.04em;
+    }
+    h1 { margin: 0; font-size: 24px; line-height: 1.25; letter-spacing: -.02em; }
+    .subtitle { margin: 3px 0 0; color: var(--muted); font-size: 14px; }
+    .local-badge, .pill {
+      display: inline-flex; align-items: center; width: fit-content;
+      border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 650;
+      background: var(--accent-soft); color: var(--accent-dark);
+    }
+    .connection { color: var(--muted); font-size: 13px; text-align: right; }
+    .tabs {
+      display: flex; gap: 5px; margin-top: 24px; padding: 5px;
+      border: 1px solid var(--line); border-radius: 13px; background: var(--surface);
+      overflow-x: auto; box-shadow: 0 2px 8px rgba(30, 41, 35, .03);
+    }
+    .tab {
+      flex: 1 0 auto; border: 0; border-radius: 9px; padding: 9px 16px;
+      background: transparent; color: var(--muted); font-weight: 600;
+    }
+    .tab:hover { background: var(--surface-soft); color: var(--ink); }
+    .tab[aria-selected="true"] { background: var(--accent-soft); color: var(--accent-dark); }
+    main { padding: 24px 0 44px; }
+    .panel { animation: appear .15s ease-out; }
+    @keyframes appear { from { opacity: .6; transform: translateY(2px); } to { opacity: 1; transform: none; } }
+    .section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 18px; }
+    h2 { margin: 0; font-size: 22px; line-height: 1.35; }
+    h3 { margin: 0 0 12px; font-size: 16px; line-height: 1.4; }
+    h4 { margin: 18px 0 8px; font-size: 14px; }
+    p { margin: 0 0 12px; }
+    .description { margin: 5px 0 0; color: var(--muted); font-size: 14px; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+    .button {
+      min-height: 38px; border: 1px solid var(--line); border-radius: 9px;
+      padding: 7px 14px; background: var(--surface); color: var(--ink); font-weight: 600;
+    }
+    .button:hover:not(:disabled) { border-color: #b7c5ba; background: var(--surface-soft); }
+    .button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+    .button.primary:hover:not(:disabled) { border-color: var(--accent-dark); background: var(--accent-dark); }
+    .button.danger { border-color: #e2bbb7; color: var(--danger); background: #fff; }
+    .button.danger:hover:not(:disabled) { background: var(--danger-soft); }
+    .button.small { min-height: 32px; padding: 4px 10px; font-size: 13px; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+      outline: 3px solid rgba(33, 110, 75, .22); outline-offset: 2px;
+    }
+    .card {
+      border: 1px solid var(--line); border-radius: var(--radius);
+      background: var(--surface); padding: 20px; box-shadow: var(--shadow);
+    }
+    .card + .card { margin-top: 16px; }
+    .grid { display: grid; gap: 16px; }
+    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.sidebar { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); align-items: start; }
+    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .stat { padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+    .stat-label { color: var(--muted); font-size: 13px; }
+    .stat-value { margin-top: 3px; font-size: 28px; line-height: 1.25; font-weight: 720; letter-spacing: -.03em; }
+    .stat-note { margin-top: 4px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .kv { display: grid; grid-template-columns: minmax(110px, .45fr) minmax(0, 1fr); gap: 9px 14px; margin: 0; font-size: 14px; }
+    .kv dt { color: var(--muted); }
+    .kv dd { margin: 0; overflow-wrap: anywhere; }
+    .notice { border-radius: 10px; padding: 12px 14px; margin: 0 0 16px; font-size: 14px; border: 1px solid transparent; overflow-wrap: anywhere; }
+    .notice.error { color: var(--danger); background: var(--danger-soft); border-color: #edcbc7; }
+    .notice.success { color: var(--accent-dark); background: var(--accent-soft); border-color: #c7dfd0; }
+    .notice.warning { color: var(--warning); background: var(--warning-soft); border-color: #ead8b3; }
+    .notice.info { color: var(--info); background: var(--info-soft); border-color: #cedde9; }
+    .global-error { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .global-error p { margin: 0; }
+    .toast { position: fixed; z-index: 10; right: 22px; bottom: 22px; max-width: min(420px, calc(100% - 44px)); box-shadow: 0 8px 30px rgba(30, 41, 35, .16); }
+    .filters { display: grid; grid-template-columns: minmax(180px, 2fr) minmax(150px, 1fr) auto auto; gap: 12px; align-items: end; }
+    .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .field + .field { margin-top: 13px; }
+    .field label, .field-label { font-size: 13px; font-weight: 650; }
+    .field input, .field select, .field textarea, .inline-input {
+      width: 100%; min-height: 40px; border: 1px solid #cfd8d1; border-radius: 9px;
+      background: #fff; color: var(--ink); padding: 8px 11px;
+    }
+    .field textarea { min-height: 120px; resize: vertical; line-height: 1.55; }
+    .field small, .help { color: var(--muted); font-size: 12px; }
+    .checkbox { display: flex; align-items: center; gap: 8px; min-height: 40px; font-size: 14px; white-space: nowrap; }
+    .checkbox input { width: 17px; height: 17px; accent-color: var(--accent); }
+    .list { display: grid; gap: 10px; margin-top: 16px; }
+    .list-item { border: 1px solid var(--line); border-radius: 11px; background: var(--surface); padding: 15px; }
+    .list-item:hover { border-color: #c3d0c6; }
+    .item-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .item-title { margin: 0; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .item-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+    .item-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .empty { padding: 30px 16px; text-align: center; color: var(--muted); border: 1px dashed #cbd5cd; border-radius: 11px; }
+    .loading { color: var(--muted); padding: 18px 0; }
+    .detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .memory-content { margin: 12px 0; font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+    .pill.neutral { background: #eef1ef; color: #4f5d54; }
+    .pill.warning { background: var(--warning-soft); color: var(--warning); }
+    .pill.danger { background: var(--danger-soft); color: var(--danger); }
+    details { margin-top: 12px; }
+    summary { cursor: pointer; color: var(--accent-dark); font-weight: 600; font-size: 14px; }
+    .evidence { margin-top: 10px; padding: 13px; border-left: 3px solid #b9d3c3; background: var(--surface-soft); border-radius: 0 9px 9px 0; }
+    .evidence.counter { border-left-color: #deb9a5; }
+    .evidence p { margin: 5px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .revision { margin-top: 10px; padding: 13px; border: 1px solid var(--line); border-radius: 9px; }
+    .revision pre { margin-top: 9px; }
+    .table-wrap { overflow-x: auto; margin-top: 14px; border: 1px solid var(--line); border-radius: 11px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: var(--surface); }
+    th, td { padding: 11px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { background: var(--surface-soft); color: var(--muted); font-weight: 650; white-space: nowrap; }
+    tr:last-child td { border-bottom: 0; }
+    td { overflow-wrap: anywhere; }
+    .job-error { color: var(--danger); max-width: 360px; white-space: pre-wrap; }
+    .operation-bar { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 16px; }
+    .token-box { border: 1px solid #bcd7c6; background: var(--accent-soft); border-radius: 11px; padding: 15px; margin-top: 15px; }
+    .token-box pre { margin: 10px 0; background: #fff; }
+    .hook-example { margin-top: 14px; }
+    .hook-example pre { max-height: 430px; overflow: auto; }
+    .provider-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+    .purpose-row { display: grid; grid-template-columns: minmax(90px, .6fr) minmax(150px, 1fr) minmax(140px, 1fr); gap: 12px; align-items: end; padding: 13px 0; border-bottom: 1px solid var(--line); }
+    .purpose-row:last-child { border-bottom: 0; }
+    .purpose-name { padding-bottom: 9px; font-size: 14px; font-weight: 650; }
+    .purpose-name small { display: block; color: var(--muted); font-weight: 400; }
+    .purpose-row .field + .field { margin-top: 0; }
+    .check { padding: 15px 0; border-bottom: 1px solid var(--line); }
+    .check:first-child { padding-top: 0; }
+    .check:last-child { border-bottom: 0; padding-bottom: 0; }
+    .check-title { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; font-weight: 650; }
+    .check p { margin: 6px 0 0; font-size: 14px; }
+    .check .action { color: var(--muted); }
+    .footer { padding: 0 0 28px; color: var(--muted); text-align: center; font-size: 12px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+    @media (max-width: 850px) {
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid.sidebar { grid-template-columns: 1fr; }
+      .filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    }
+    @media (max-width: 620px) {
+      .shell { width: min(100% - 24px, 1180px); }
+      .topbar { padding-top: 20px; }
+      .brand-row { align-items: flex-start; }
+      .connection { max-width: 120px; }
+      .local-badge { display: none; }
+      .tabs { margin-top: 18px; }
+      .tab { padding: 8px 13px; }
+      main { padding-top: 18px; }
+      .section-heading { flex-direction: column; gap: 12px; }
+      .section-heading .actions { width: 100%; }
+      .card { padding: 16px; }
+      .grid.two { grid-template-columns: 1fr; }
+      .filters { grid-template-columns: 1fr; }
+      .purpose-row { grid-template-columns: 1fr; gap: 8px; }
+      .purpose-name { padding-bottom: 0; }
+      .item-top, .detail-head { flex-direction: column; }
+      .kv { grid-template-columns: 1fr; gap: 2px; }
+      .kv dd { margin-bottom: 8px; }
+      .stat-value { font-size: 24px; }
+      .toast { right: 12px; bottom: 12px; max-width: calc(100% - 24px); }
+    }
+    @media (prefers-reduced-motion: reduce) { .panel { animation: none; } }
+  </style>
+  <script src="/static/admin.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="shell">
+      <div class="brand-row">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">A</div>
+          <div>
+            <h1>Alma 记忆系统</h1>
+            <p class="subtitle">你的本地记忆，看得清，也改得动。</p>
+          </div>
+        </div>
+        <div>
+          <div class="local-badge">仅此设备</div>
+          <div id="connection" class="connection" role="status">正在连接…</div>
+        </div>
+      </div>
+      <nav class="tabs" role="tablist" aria-label="管理页面">
+        <button class="tab" type="button" role="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview" aria-selected="true">概览</button>
+        <button class="tab" type="button" role="tab" id="tab-memories" data-tab="memories" aria-controls="panel-memories" aria-selected="false" tabindex="-1">记忆</button>
+        <button class="tab" type="button" role="tab" id="tab-activity" data-tab="activity" aria-controls="panel-activity" aria-selected="false" tabindex="-1">活动</button>
+        <button class="tab" type="button" role="tab" id="tab-graph" data-tab="graph" aria-controls="panel-graph" aria-selected="false" tabindex="-1">图谱</button>
+        <button class="tab" type="button" role="tab" id="tab-jobs" data-tab="jobs" aria-controls="panel-jobs" aria-selected="false" tabindex="-1">任务与同步</button>
+        <button class="tab" type="button" role="tab" id="tab-access" data-tab="access" aria-controls="panel-access" aria-selected="false" tabindex="-1">接入</button>
+        <button class="tab" type="button" role="tab" id="tab-settings" data-tab="settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">设置</button>
+        <button class="tab" type="button" role="tab" id="tab-maintenance" data-tab="maintenance" aria-controls="panel-maintenance" aria-selected="false" tabindex="-1">维护</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="shell">
+    <div id="global-error" class="notice error global-error" role="alert" hidden>
+      <p id="global-error-text"></p>
+      <button id="dismiss-error" class="button small" type="button">关闭</button>
+    </div>
+    <div id="toast" class="notice success toast" role="status" hidden></div>
+
+    <section id="panel-overview" class="panel" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="section-heading">
+        <div>
+          <h2>概览</h2>
+          <p class="description">快速确认记忆库、后台任务和模型是否工作正常。</p>
+        </div>
+        <button id="refresh-overview" class="button" type="button">刷新状态</button>
+      </div>
+      <div id="overview-error" class="notice error" role="alert" hidden></div>
+      <div id="overview-attention" class="notice warning" role="status" hidden></div>
+      <div id="overview-stats" class="stats" aria-live="polite"></div>
+      <div class="grid two">
+        <article class="card">
+          <h3>存储与同步</h3>
+          <dl id="storage-details" class="kv"></dl>
+        </article>
+        <article class="card">
+          <h3>模型与任务</h3>
+          <dl id="runtime-details" class="kv"></dl>
+        </article>
+      </div>
+    </section>
+
+    <section id="panel-memories" class="panel" role="tabpanel" aria-labelledby="tab-memories" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>记忆</h2>
+          <p class="description">搜索内容、查看依据和历史版本；修正会生成新版本，不会抹掉历史。</p>
+        </div>
+      </div>
+      <form id="memory-search" class="card">
+        <div class="filters">
+          <div class="field">
+            <label for="memory-query">搜索记忆</label>
+            <input id="memory-query" name="query" type="search" placeholder="输入内容、关键词或上下文" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="memory-space">空间（可选）</label>
+            <input id="memory-space" name="space" type="text" list="space-suggestions" placeholder="例如 user/shared" autocomplete="off">
+            <datalist id="space-suggestions"></datalist>
+          </div>
+          <label class="checkbox" for="include-inactive">
+            <input id="include-inactive" type="checkbox" checked>
+            包含已弃用和已取代
+          </label>
+          <button class="button primary" type="submit">搜索</button>
+        </div>
+      </form>
+      <div id="memory-error" class="notice error" role="alert" hidden></div>
+      <div id="memory-result-note" class="description" aria-live="polite"></div>
+      <div id="memory-list" class="list"></div>
+      <article id="memory-detail" class="card" aria-live="polite" hidden></article>
+    </section>
+
+    <section id="panel-activity" class="panel" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>活动</h2>
+          <p class="description">各个 Agent 上传了哪些对话、每次提取得到了什么、每轮给 Agent 召回了哪些记忆。</p>
+        </div>
+        <button id="refresh-activity" class="button" type="button">刷新</button>
+      </div>
+      <div class="card">
+        <div class="operation-bar">
+          <button class="button small primary" type="button" data-activity="conversations">对话</button>
+          <button class="button small" type="button" data-activity="extractions">提取</button>
+          <button class="button small" type="button" data-activity="recalls">召回</button>
+          <select id="activity-agent" class="inline-input" style="width: auto; min-width: 220px" aria-label="按 Agent 筛选对话"></select>
+        </div>
+        <div id="activity-agents" class="item-meta"></div>
+      </div>
+      <div id="activity-error" class="notice error" role="alert" hidden></div>
+      <div id="activity-list" class="list"></div>
+    </section>
+
+    <section id="panel-graph" class="panel" role="tabpanel" aria-labelledby="tab-graph" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>记忆图谱</h2>
+          <p class="description">自下而上四层：Agent → 原始对话 → 记忆与实体 → 整合认识，光点沿提取方向流动。点任意节点追溯它的来龙去脉；"按时间回放"可以看你的记忆是怎样一点点长出来的。</p>
+        </div>
+        <button id="refresh-graph" class="button" type="button">刷新</button>
+      </div>
+      <div class="operation-bar">
+        <label class="checkbox" for="graph-inactive"><input id="graph-inactive" type="checkbox"> 包含已弃用和已取代</label>
+        <span id="graph-summary" class="help"></span>
+      </div>
+      <div id="graph-error" class="notice error" role="alert" hidden></div>
+      <div id="graph-canvas" style="position: relative; height: 70vh; min-height: 420px; border-radius: 14px; overflow: hidden; background: #0b1210;"></div>
+    </section>
+
+    <section id="panel-jobs" class="panel" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>任务与同步</h2>
+          <p class="description">处理待办提取任务、同步 Git 仓库，或从记忆文件重建本地索引。</p>
+        </div>
+        <button id="refresh-jobs" class="button" type="button">刷新任务</button>
+      </div>
+      <div class="card">
+        <div class="operation-bar">
+          <button id="process-jobs" class="button primary" type="button">处理最多 20 个待办</button>
+          <button id="sync-now" class="button" type="button">立即同步</button>
+          <button id="rebuild-index" class="button" type="button">重建索引</button>
+        </div>
+        <p class="help">同步会按仓库配置拉取并推送；重建索引不会改写记忆内容。若同步发生冲突，请先处理 Git 冲突。</p>
+        <div id="job-operation-result" role="status" hidden></div>
+      </div>
+      <article class="card">
+        <h3>同步状态</h3>
+        <dl id="job-sync-details" class="kv"></dl>
+      </article>
+      <article class="card">
+        <h3>最近任务</h3>
+        <div id="jobs-error" class="notice error" role="alert" hidden></div>
+        <div id="jobs-list"></div>
+      </article>
+    </section>
+
+    <section id="panel-access" class="panel" role="tabpanel" aria-labelledby="tab-access" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>接入</h2>
+          <p class="description">为本地 Agent 创建一组凭据，通过通用 Hook 读取或写入记忆。</p>
+        </div>
+        <button id="refresh-agents" class="button" type="button">刷新列表</button>
+      </div>
+      <div class="grid sidebar">
+        <div>
+          <form id="agent-form" class="card">
+            <h3>注册 Agent</h3>
+            <div class="field">
+              <label for="agent-name">名称</label>
+              <input id="agent-name" name="name" required maxlength="100" placeholder="例如：我的助手" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="agent-kind">类型</label>
+              <input id="agent-kind" name="kind" value="generic" required maxlength="60" autocomplete="off">
+              <small>不确定时保留 generic。</small>
+            </div>
+            <p class="help">Claude Code、Codex、Cursor、OpenClaw、DeepSeek Harness 请直接在终端运行 <span class="mono">mem connect &lt;名称&gt;</span>，会自动写好钩子。这里只用于自己开发的 Agent。</p>
+            <div class="actions">
+              <button class="button primary" type="submit">注册并生成令牌</button>
+            </div>
+            <div id="agent-form-result" role="status" hidden></div>
+          </form>
+          <div id="agent-credentials" class="token-box" hidden>
+            <strong>令牌只显示这一次</strong>
+            <p class="help">请现在复制并妥善保存。刷新列表不会再次显示它，本页面也不会保存它。</p>
+            <div class="field">
+              <span class="field-label">Agent ID</span>
+              <pre id="new-agent-id"></pre>
+            </div>
+            <div class="field">
+              <span class="field-label">本地令牌</span>
+              <pre id="new-agent-token"></pre>
+            </div>
+            <div class="actions">
+              <button id="copy-token" class="button small" type="button">复制令牌</button>
+            </div>
+            <div class="hook-example">
+              <h3>接入示例</h3>
+              <p class="help">每轮对话前 <span class="mono">POST /v1/hook/recall</span> 取回记忆并放进上下文；对话结束后 <span class="mono">POST /v1/turns</span> 提交这一轮。请求头带 <span class="mono">Authorization: Bearer 令牌</span>。</p>
+              <pre id="hook-json"></pre>
+              <div class="actions">
+                <button id="copy-hook" class="button small" type="button">复制 JSON</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <article class="card">
+          <h3>已接入的 Agent</h3>
+          <p class="help">列表不包含令牌，也不能找回旧令牌。</p>
+          <div id="agents-error" class="notice error" role="alert" hidden></div>
+          <div id="agents-list" class="list"></div>
+        </article>
+      </div>
+    </section>
+
+    <section id="panel-settings" class="panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>设置</h2>
+          <p class="description">Alma 需要连接四样外部服务：理解记忆的大模型、做语义召回的向量模型、保存档案的 GitHub 仓库，以及本机的 Neo4j。这里都可以配置和测试；密钥只交给本机 Hub，不会回显。</p>
+        </div>
+        <button id="refresh-settings" class="button" type="button">重新读取</button>
+      </div>
+      <div id="settings-error" class="notice error" role="alert" hidden></div>
+      <form id="preset-form" class="card">
+        <h3>1. 大模型与向量模型 · 快速配置</h3>
+        <p class="help">选一个服务商，填入 API Key 即可。带"含向量"的预设会同时配好向量模型；借用 Claude Code / Codex 订阅不需要 Key。</p>
+        <div class="filters">
+          <div class="field">
+            <label for="preset-select">服务商</label>
+            <select id="preset-select"></select>
+          </div>
+          <div class="field">
+            <label for="preset-key">API Key</label>
+            <input id="preset-key" type="password" placeholder="已保存过可留空" autocomplete="new-password" spellcheck="false">
+          </div>
+          <button class="button primary" type="submit">保存并测试</button>
+        </div>
+        <div id="preset-result" role="status" hidden></div>
+      </form>
+      <div class="card">
+        <h3>2. 自定义服务与用途</h3>
+        <p class="help">任何 OpenAI 兼容服务都可以接入；提取、整理、向量三个用途可以分别指定服务商和模型。</p>
+        <div id="model-mode" class="provider-status"></div>
+        <div class="field">
+          <label for="provider-select">要编辑的提供方</label>
+          <select id="provider-select"></select>
+        </div>
+      </div>
+      <form id="provider-form" class="card">
+        <h3>提供方</h3>
+        <div class="grid two">
+          <div class="field">
+            <label for="provider-name">显示名称（可选）</label>
+            <input id="provider-name" maxlength="100" placeholder="例如：本地模型" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="provider-model">默认模型</label>
+            <input id="provider-model" required maxlength="200" placeholder="例如：gpt-4o-mini" autocomplete="off">
+          </div>
+        </div>
+        <div class="field">
+          <label for="provider-url">API Base URL</label>
+          <input id="provider-url" type="url" required placeholder="https://example.com/v1" autocomplete="off">
+          <small>服务需要兼容 OpenAI 的 /chat/completions 接口。</small>
+        </div>
+        <div class="field">
+          <label for="provider-key">API Key</label>
+          <input id="provider-key" type="password" placeholder="留空则保留已保存的密钥" autocomplete="new-password" spellcheck="false">
+          <small id="provider-key-note">密钥仅提交给本地 Hub，不会回显。</small>
+        </div>
+        <h3>模型用途</h3>
+        <p class="help">每个用途可选择提供方，并用不同模型覆盖默认模型。未配置的用途保持未配置。</p>
+        <div id="purpose-rows">
+          <div class="purpose-row" data-purpose="extract">
+            <div class="purpose-name">提取<small>从对话中整理记忆</small></div>
+            <div class="field"><label for="purpose-provider-extract">提供方</label><select id="purpose-provider-extract"></select></div>
+            <div class="field"><label for="purpose-model-extract">模型覆盖（可选）</label><input id="purpose-model-extract" autocomplete="off"></div>
+          </div>
+          <div class="purpose-row" data-purpose="consolidate">
+            <div class="purpose-name">整理<small>每天合并、提炼记忆</small></div>
+            <div class="field"><label for="purpose-provider-consolidate">提供方</label><select id="purpose-provider-consolidate"></select></div>
+            <div class="field"><label for="purpose-model-consolidate">模型覆盖（可选）</label><input id="purpose-model-consolidate" autocomplete="off"></div>
+          </div>
+          <div class="purpose-row" data-purpose="embedding">
+            <div class="purpose-name">向量<small>换种说法、换种语言也能召回</small></div>
+            <div class="field"><label for="purpose-provider-embedding">提供方</label><select id="purpose-provider-embedding"></select></div>
+            <div class="field"><label for="purpose-model-embedding">向量模型</label><input id="purpose-model-embedding" placeholder="例如 doubao-embedding-vision-251215" autocomplete="off"></div>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="button primary" type="submit">保存模型设置</button>
+        </div>
+        <div id="provider-form-result" role="status" hidden></div>
+      </form>
+      <form id="model-test-form" class="card">
+        <h3>测试已保存的配置</h3>
+        <p class="help">测试使用 Hub 中已保存的密钥，不会读取或显示密钥内容。请先保存再测试。</p>
+        <div class="filters">
+          <div class="field">
+            <label for="test-purpose">测试用途</label>
+            <select id="test-purpose">
+              <option value="extract">提取</option>
+              <option value="consolidate">整理</option>
+              <option value="embedding">向量</option>
+            </select>
+          </div>
+          <button class="button" type="submit">测试连接</button>
+        </div>
+        <div id="model-test-result" role="status" hidden></div>
+      </form>
+      <form id="repo-form" class="card">
+        <h3>3. GitHub 记忆仓库</h3>
+        <p class="help">建议新建一个<strong>空的私有仓库</strong>。推荐 SSH 地址（<span class="mono">git@github.com:你的用户名/仓库名.git</span>），需要先把本机 SSH 公钥添加到 GitHub；HTTPS 地址需要本机已配置 Git 凭据。启动时和每 4 小时拉取，每晚整理后推送。</p>
+        <dl id="repo-details" class="kv"></dl>
+        <div class="filters">
+          <div class="field">
+            <label for="repo-url">仓库地址</label>
+            <input id="repo-url" placeholder="git@github.com:you/alma-memory.git" autocomplete="off" spellcheck="false">
+          </div>
+          <button class="button primary" type="submit">保存并测试</button>
+          <button id="repo-test" class="button" type="button">测试连接</button>
+          <button id="repo-sync" class="button" type="button">立即同步</button>
+        </div>
+        <div id="repo-result" role="status" hidden></div>
+      </form>
+      <form id="db-form" class="card">
+        <h3>4. 图数据库 Neo4j</h3>
+        <p class="help">图、向量和全文检索都在本机 Neo4j 里完成。<span class="mono">mem setup</span> 会自动安装；已经有 Neo4j 的，可以在这里连接（建议用单独的数据库，切换后会从 Git 自动重建）。</p>
+        <dl id="db-details" class="kv"></dl>
+        <div class="grid two">
+          <div class="field"><label for="db-uri">地址</label><input id="db-uri" placeholder="bolt://127.0.0.1:7687" autocomplete="off"></div>
+          <div class="field"><label for="db-database">数据库</label><input id="db-database" value="neo4j" autocomplete="off"></div>
+          <div class="field"><label for="db-user">用户名</label><input id="db-user" value="neo4j" autocomplete="off"></div>
+          <div class="field"><label for="db-password">密码</label><input id="db-password" type="password" autocomplete="new-password"></div>
+        </div>
+        <div class="actions">
+          <button class="button primary" type="submit">连接并切换</button>
+          <button id="db-start" class="button" type="button">启动本机 Neo4j</button>
+        </div>
+        <div id="db-result" role="status" hidden></div>
+      </form>
+    </section>
+
+    <section id="panel-maintenance" class="panel" role="tabpanel" aria-labelledby="tab-maintenance" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>维护</h2>
+          <p class="description">备份完整记忆历史，并用本地检查找出需要处理的问题。</p>
+        </div>
+      </div>
+      <div class="grid two">
+        <form id="backup-form" class="card">
+          <h3>创建备份</h3>
+          <p class="help">备份包含 Git 历史、未推送提交和待办任务；不包含模型密钥或 Agent 令牌。</p>
+          <div class="field">
+            <label for="backup-destination">目标目录</label>
+            <input id="backup-destination" required placeholder="例如：/Users/you/Backups/memory-2026-11-02" autocomplete="off">
+            <small>这是运行 Hub 的设备上的路径，必须不存在或为空，且不能位于记忆仓库内部。</small>
+          </div>
+          <div class="actions">
+            <button class="button primary" type="submit">开始备份</button>
+          </div>
+          <div id="backup-result" role="status" hidden></div>
+        </form>
+        <article class="card">
+          <h3>本地诊断</h3>
+          <p class="help">检查 Git 工作区、未推送提交和运行状态，不会修改文件或连接远程仓库。</p>
+          <button id="run-doctor" class="button" type="button">运行 Doctor</button>
+          <div id="doctor-summary" role="status" hidden></div>
+        </article>
+      </div>
+      <article id="doctor-results" class="card" hidden>
+        <h3>检查结果</h3>
+        <div id="doctor-checks"></div>
+      </article>
+    </section>
+  </main>
+  <footer class="shell footer">Alma 记忆系统 · 本地控制台 · 数据操作均通过本机 Memory Hub 完成</footer>
+</body>
+</html>

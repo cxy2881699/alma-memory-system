@@ -1,0 +1,12 @@
+{
+  "id": "agent-memory",
+  "name": "Agent Memory",
+  "description": "Cross-agent memory: injects relevant memories each turn and captures finished turns.",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "home": { "type": "string" }
+    }
+  }
+}

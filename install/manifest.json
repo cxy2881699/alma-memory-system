@@ -1,0 +1,108 @@
+{
+  "format": "agent-memory-install-manifest",
+  "version": 1,
+  "application": "agent-memory-hub",
+  "application_version": "0.2.0",
+  "requirements": {
+    "python": ">=3.12",
+    "git": "available on PATH"
+  },
+  "commands": {
+    "backup": {
+      "module": "memhub.lifecycle",
+      "callable": "create_backup",
+      "description": "Copy the complete Git memory worktree and export sanitized pending jobs and non-secret config.",
+      "destination": "new or empty directory",
+      "output": "JSON-compatible result object"
+    },
+    "restore": {
+      "module": "memhub.lifecycle",
+      "callable": "restore_backup",
+      "description": "Restore into a new or empty directory and rebuild through GitMemoryRepository.",
+      "destination": "new or empty directory",
+      "output": "JSON-compatible result object"
+    },
+    "diagnose": {
+      "module": "memhub.lifecycle",
+      "callable": "diagnose",
+      "description": "Run local-only repository and runtime health checks without fetching or pushing.",
+      "output": "JSON-compatible result object"
+    },
+    "bootstrap": {
+      "module": "install.bootstrap",
+      "callable": "bootstrap_install",
+      "description": "Check prerequisites and create or resume a local install with idempotent state.",
+      "output": "JSON-compatible result object; install.bootstrap.json_output serializes it"
+    }
+  },
+  "health": {
+    "overall_statuses": [
+      "ok",
+      "warning",
+      "error"
+    ],
+    "check_fields": [
+      "name",
+      "status",
+      "message",
+      "action",
+      "details"
+    ],
+    "checks": [
+      "python",
+      "git",
+      "repository",
+      "git_head",
+      "working_tree",
+      "unpushed_commits",
+      "runtime"
+    ],
+    "policy": "Every non-ok result includes a concrete remediation action. Diagnostics do not fetch remotes or mutate external state."
+  },
+  "config": {
+    "install_layout": {
+      "repository": "repository/",
+      "runtime": "runtime.db",
+      "state": "install-state.json"
+    },
+    "backup_layout": {
+      "manifest": "manifest.json",
+      "repository": "repository/ (including .git and unpushed commits)",
+      "pending_jobs": "runtime/jobs.json",
+      "non_secret_config": "runtime/config.json"
+    },
+    "runtime_contract": {
+      "source": "RuntimeStore SQLite tables",
+      "included": [
+        "jobs with status pending",
+        "config entries after recursive credential removal"
+      ],
+      "excluded": [
+        "secrets table",
+        "agent_tokens table",
+        "API keys, tokens, passwords, credentials, and private keys in config or job payloads",
+        "running, failed, and completed jobs",
+        "model call logs and delivery history"
+      ],
+      "restore": "Pending jobs and sanitized config are recreated in a new runtime.db. Secrets are never recreated or requested."
+    },
+    "state_contract": {
+      "format": "agent-memory-install",
+      "version": 1,
+      "required_fields": [
+        "install_id",
+        "created_at",
+        "repository",
+        "runtime"
+      ],
+      "idempotence": "An existing valid install-state.json is preserved, including install_id and created_at."
+    }
+  },
+  "safety": {
+    "shell_download_execution": false,
+    "secret_prompts": false,
+    "automatic_external_services": false,
+    "automatic_remote_changes": false,
+    "network_access_required": false
+  }
+}

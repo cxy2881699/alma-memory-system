@@ -1,0 +1,794 @@
+"""Write-time understanding: capture turns, extract and integrate memories, consolidate, deprecate.
+
+Nothing is deleted. Changes become new revisions; deprecation follows the derivation chain
+(raw turn -> memory -> consolidated memory), and every change is a Git commit whose author is
+the agent@device (or memory-hub@device for consolidation) that caused it.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+import re
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterable
+from urllib.parse import urlsplit
+
+from .entities import entity_id_for, link, linkable, normalize
+from .index import LocalIndex
+from .model_gateway import ModelGateway, ModelGatewayBudgetError, ModelNotConfigured, load_prompt, redact_data, redact_text
+from .models import (
+    ENTITY_TYPES,
+    RECALLABLE,
+    CognitiveCommit,
+    Entity,
+    Epistemic,
+    EventReceipt,
+    Evidence,
+    Memory,
+    MemoryRevision,
+    MemoryStatus,
+    Relation,
+    SourceEvent,
+    content_hash,
+    iso_now,
+    stable_id,
+    utcnow,
+)
+from .recall import Recaller
+from .repository import GitMemoryRepository
+from .runtime import RuntimeStore
+from .text import strip_memory_context, truncate
+
+POLICY_VERSION = "extract-v2"
+MEMORY_TYPES = {"decision", "convention", "preference", "fact", "experience", "event", "todo", "insight"}
+OP_LABELS = {"add": "新增", "update": "更新", "support": "确认", "supersede": "取代", "dispute": "存疑",
+             "explicit": "记住", "revise": "修订", "deprecate": "弃用", "review": "待复核", "undo": "撤销",
+             "merge": "合并", "insight": "提炼", "expire": "过期", "keep": "保留"}
+
+
+class CognitiveError(RuntimeError):
+    pass
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def memory_id_for(space: str, content: str) -> str:
+    return stable_id("mem", space, re.sub(r"\s+", "", content.casefold()))
+
+
+def _locked(method):
+    """Run a read-modify-write on the repository under the cross-process write lock."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.repository.transaction():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+class Changes:
+    """Memories touched by one cognitive commit, keyed by id, with the reason for each."""
+
+    def __init__(self, repository: GitMemoryRepository):
+        self.repository = repository
+        self.items: dict[str, tuple[Memory, str]] = {}
+        self.base_revisions: dict[str, int | None] = {}
+        self.summary: Counter[str] = Counter()
+        # New or changed entities referenced by the memories above.
+        self.entities: dict[str, Entity] = {}
+
+    def current(self, memory_id: str, fallback: Memory | None = None) -> Memory | None:
+        if memory_id in self.items:
+            return self.items[memory_id][0]
+        return self.repository.get_memory(memory_id) or fallback
+
+    def put(self, memory: Memory, reason: str) -> None:
+        if memory.id not in self.base_revisions:
+            current = self.repository.get_memory(memory.id)
+            self.base_revisions[memory.id] = memory.revision if current else None
+        self.items[memory.id] = (memory, reason)
+        self.summary[reason] += 1
+
+    def __bool__(self) -> bool:
+        return bool(self.items)
+
+
+class Cognition:
+    def __init__(self, repository: GitMemoryRepository, index: LocalIndex, gateway: ModelGateway,
+                 runtime: RuntimeStore, recaller: Recaller, home: Path, system_author: str = "memory-hub"):
+        self.repository = repository
+        self.index = index
+        self.gateway = gateway
+        self.runtime = runtime
+        self.recaller = recaller
+        self.home = home
+        self.system_author = system_author
+        # Set by the Hub when vector recall is available; both return a VectorQuery or None.
+        self.vector_for_text = None
+        self.vector_for_memory = None
+
+    # ================================================================== capture
+    def ingest_many(self, events: list[SourceEvent], author: str, commit: bool = True) -> list[EventReceipt]:
+        with self.repository.transaction():
+            return self._ingest_many(events, author, commit)
+
+    def _ingest_many(self, events: list[SourceEvent], author: str, commit: bool) -> list[EventReceipt]:
+        receipts: list[EventReceipt] = []
+        accepted: list[SourceEvent] = []
+        for event in events:
+            if event.privacy_mode == "incognito":
+                receipts.append(EventReceipt(event_id=event.event_id, revision=event.revision, status="rejected", detail="incognito"))
+                continue
+            # Raw turns end up on GitHub; keys and tokens never need to be remembered.
+            event.user_text = redact_text(strip_memory_context(event.user_text))
+            event.assistant_text = redact_text(strip_memory_context(event.assistant_text))
+            event.tools = redact_data(event.tools)
+            if not event.user_text and not event.assistant_text:
+                receipts.append(EventReceipt(event_id=event.event_id, revision=event.revision, status="rejected", detail="empty"))
+                continue
+            event.with_hash()
+            latest = self.repository.get_event(event.event_id)
+            if latest is not None:
+                if latest.content_hash == event.content_hash:
+                    receipts.append(EventReceipt(event_id=event.event_id, revision=latest.revision, status="duplicate"))
+                    continue
+                event.revision = latest.revision + 1
+                event.with_hash()
+            self.repository.put_event(event)
+            self.index.upsert_event(event, processed=event.kind == "explicit")
+            accepted.append(event)
+            receipts.append(EventReceipt(event_id=event.event_id, revision=event.revision, status="accepted"))
+        if accepted and commit:
+            sessions = sorted({e.session_id for e in accepted})
+            self.index.set_watermark(self.repository.commit(
+                f"对话 {len(accepted)} 轮 · {author}", author=author,
+                trailers={"Session": ", ".join(sessions)[:200], "Events": ", ".join(e.key for e in accepted)[:500]},
+            ))
+        for event in accepted:
+            if event.kind == "conversation":
+                self.runtime.enqueue("extract", {"event_id": event.event_id, "revision": event.revision})
+        if accepted:
+            self.runtime.audit("events.accepted", {"agent": author, "count": len(accepted)})
+        return receipts
+
+    # ================================================================== extraction
+    async def process_jobs(self, limit: int = 20) -> int:
+        if not self.gateway.configured("extract"):
+            return 0
+        processed = 0
+        for _ in range(limit):
+            job = self.runtime.claim("extract")
+            if not job:
+                break
+            try:
+                await self.extract(job["payload"]["event_id"], int(job["payload"]["revision"]))
+                self.runtime.complete_job(job["id"])
+                processed += 1
+            except (ModelNotConfigured, ModelGatewayBudgetError):
+                self.runtime.release_job(job["id"])
+                break
+            except Exception as exc:  # the job keeps its event; retry with backoff
+                self.runtime.fail_job(job["id"], f"{type(exc).__name__}: {exc}"[:2000])
+        return processed
+
+    def _model_is_local(self, purpose: str = "extract") -> bool:
+        try:
+            route = self.gateway._route(purpose)
+            if route.provider.api_type != "openai":
+                return False
+            parsed = urlsplit(route.provider.base_url)
+            return (parsed.scheme in {"http", "https"} and not parsed.username and not parsed.password
+                    and parsed.hostname in {"127.0.0.1", "localhost", "::1"})
+        except (AttributeError, TypeError, ValueError):
+            return False
+        except Exception:
+            return False
+
+    def _deprecated_events(self) -> set[str]:
+        deprecated = self.repository.deprecated_events()
+        private_path = self.repository.root / "private_events" / "deprecations"
+        deprecated.update(path.stem for path in private_path.glob("*.json"))
+        return deprecated
+
+    def _put_event_deprecation(self, event: SourceEvent, reason: str, actor: str) -> None:
+        if event.privacy_mode != "local_only":
+            self.repository.put_event_deprecation(event.event_id, reason, actor)
+            return
+        # The repository currently has no privacy-aware event-deprecation API.
+        # Keep cognitive-side metadata below an already ignored private directory.
+        path = self.repository.root / "private_events" / "deprecations" / f"{event.event_id}.json"
+        self.repository._atomic_json(path, {
+            "event_id": event.event_id, "reason": reason, "actor": actor, "created_at": iso_now(),
+            "privacy_mode": "local_only",
+        })
+
+    async def extract(self, event_id: str, revision: int) -> CognitiveCommit | None:
+        event = self.repository.get_event(event_id, revision)
+        if event is None:
+            raise CognitiveError(f"Event not found: {event_id}@{revision}")
+        if event.event_id in self._deprecated_events():
+            self.index.mark_event_processed(event.key)
+            return None
+        if event.privacy_mode != "normal" and not self._model_is_local():
+            # Private turns are never sent to a remote model.
+            self.index.mark_event_processed(event.key)
+            return None
+        model_version = self.gateway.active_model_version("extract")
+        commit_id = stable_id("cog", event.key, POLICY_VERSION, model_version)
+        existing = self.repository.get_commit(commit_id)
+        if existing:
+            self._reindex(existing.memory_ids)
+            self.index.mark_event_processed(event.key)
+            return existing
+        settings = self.runtime.settings()
+        spaces = list(dict.fromkeys([event.space, "user/shared"]))
+        query = f"{event.user_text}\n{event.assistant_text[:2000]}"
+        vector = await asyncio.to_thread(self.vector_for_text, query) if self.vector_for_text else None
+        known = {h.memory.id: h.memory for h in self.recaller.search(query, spaces, limit=settings["extract"]["top_k"], vector=vector)}
+        previous = self.index.previous_event(event)
+        project = self.repository.get_project(event.project_id) if event.project_id else None
+        max_chars = settings["extract"]["max_turn_chars"]
+        visible = {e.id: e for e in self.index.entities_in(spaces)}
+        linked = [visible[i] for i in link(query, visible.values())]
+        payload = {
+            "NOW": datetime.now().astimezone().isoformat(timespec="minutes"),
+            "PROJECT": project.name if project else "",
+            "CONTEXT": {"user": truncate(previous.user_text, 600), "assistant": truncate(previous.assistant_text, 600)} if previous else None,
+            "TURN": {
+                "user": truncate(event.user_text, max_chars),
+                "assistant": truncate(event.assistant_text, max_chars),
+                "tools": [{"name": t.get("name"), "summary": truncate(str(t.get("summary", "")), 400)} for t in event.tools[:20]],
+            },
+            "KNOWN_MEMORIES": [
+                {"id": m.id, "type": m.type, "content": m.content, "conditions": m.conditions, "status": m.status.value}
+                for m in known.values()
+            ],
+            "KNOWN_ENTITIES": [{"name": e.name, "type": e.type, "aliases": e.aliases} for e in linked[:30]],
+        }
+        result = await self.gateway.generate_json("extract", load_prompt("extract", self.home), payload)
+        proposals = result.get("memories", []) if isinstance(result, dict) else result
+        if not isinstance(proposals, list):
+            raise CognitiveError("extraction output must contain a memories list")
+        return self.apply_extraction(event, proposals, known, model_version, commit_id)
+
+    def _evidence(self, event: SourceEvent, raw: Any) -> list[Evidence]:
+        sources = {
+            "user": _norm(event.user_text),
+            "assistant": _norm(event.assistant_text),
+            "tool": _norm(json.dumps(event.tools, ensure_ascii=False)),
+        }
+        result: list[Evidence] = []
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role", "user"))
+            quote = _norm(str(item.get("quote", "")))
+            if role in sources and len(quote) >= 4 and quote in sources[role]:
+                result.append(Evidence(event_id=event.event_id, revision=event.revision, role=role, quote=quote[:400]))
+        return result[:3]
+
+    def apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
+                         model_version: str, commit_id: str | None = None) -> CognitiveCommit:
+        with self.repository.transaction():
+            return self._apply_extraction(event, proposals, known, model_version, commit_id)
+
+    def _apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
+                          model_version: str, commit_id: str | None) -> CognitiveCommit:
+        changes = Changes(self.repository)
+        for proposal in proposals[:12]:
+            if not isinstance(proposal, dict):
+                continue
+            op = str(proposal.get("op") or "add").lower()
+            content = _norm(str(proposal.get("content") or ""))
+            evidence = self._evidence(event, proposal.get("evidence"))
+            if not evidence:
+                continue
+            try:
+                epistemic = Epistemic(str(proposal.get("epistemic") or "explicit"))
+            except ValueError:
+                epistemic = Epistemic.explicit
+            conditions = _norm(str(proposal.get("conditions") or ""))[:300]
+            if epistemic == Epistemic.inferred and not conditions:
+                continue
+            target_id = proposal.get("target_id")
+            target = changes.current(target_id, known[target_id]) if isinstance(target_id, str) and target_id in known else None
+            if op not in ("add", "support", "update", "supersede", "dispute") or (op != "add" and target is None):
+                op = "add"
+            if op in ("support", "update"):
+                updated = target.model_copy(deep=True)
+                if event.privacy_mode == "local_only":
+                    updated.sync_remote = False
+                self._merge_evidence(updated, evidence, proposal.get("keywords"))
+                updated.entities = list(dict.fromkeys(
+                    [*updated.entities, *self._entities(event, proposal.get("entities"), updated.space, changes)]))
+                if op == "update" and content:
+                    updated.content = content
+                    updated.conditions = conditions or updated.conditions
+                    updated.confidence = max(updated.confidence, self._confidence(proposal))
+                if updated.status == MemoryStatus.review:
+                    updated.status = MemoryStatus.active
+                changes.put(updated, op)
+                continue
+            if not content:
+                continue
+            memory = self._new_memory(event, proposal, content, epistemic, conditions, evidence, model_version)
+            memory.entities = self._entities(event, proposal.get("entities"), memory.space, changes)
+            same = changes.current(memory.id)
+            if same is not None and same.status in RECALLABLE:
+                updated = same.model_copy(deep=True)
+                if event.privacy_mode == "local_only":
+                    updated.sync_remote = False
+                self._merge_evidence(updated, evidence, proposal.get("keywords"))
+                updated.entities = list(dict.fromkeys([*updated.entities, *memory.entities]))
+                changes.put(updated, "support")
+                continue
+            if op == "supersede":
+                old = target.model_copy(deep=True)
+                old.status, old.status_reason = MemoryStatus.superseded, f"被 {memory.id} 取代"
+                memory.relations.append(Relation(type="supersedes", target_id=old.id))
+                changes.put(old, "superseded")
+            elif op == "dispute":
+                old = target.model_copy(deep=True)
+                old.status, old.status_reason = MemoryStatus.disputed, f"与 {memory.id} 矛盾"
+                memory.status = MemoryStatus.disputed
+                memory.relations.append(Relation(type="contradicts", target_id=old.id))
+                changes.put(old, "disputed")
+            changes.put(memory, op)
+        return self._commit(
+            changes, kind="extract", actor=event.agent_id, event_refs=[event.key], commit_id=commit_id,
+            model_version=model_version, sync_remote=event.privacy_mode == "normal",
+        )[0]
+
+    def _entities(self, event: SourceEvent, raw: Any, space: str, changes: Changes) -> list[str]:
+        """Resolve proposed entities: reuse a visible entity of the same type sharing a name or alias, else create one."""
+        turn = f"{event.user_text}\n{event.assistant_text}\n{json.dumps(event.tools, ensure_ascii=False)}".casefold()
+        spaces = list(dict.fromkeys([space, "user/shared"]))
+        ids: list[str] = []
+        for item in (raw if isinstance(raw, list) else [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            name = _norm(str(item.get("name") or ""))[:60]
+            # Names must come from this turn, not from the model's imagination.
+            if not linkable(name) or normalize(name) not in turn:
+                continue
+            entity_type = str(item.get("type") or "other").lower()
+            entity_type = entity_type if entity_type in ENTITY_TYPES else "other"
+            aliases = [a for a in (_norm(str(x))[:60] for x in item.get("aliases") or []) if linkable(a)][:5] \
+                if isinstance(item.get("aliases"), list) else []
+            names = {normalize(n) for n in [name, *aliases]}
+            pool = {e.id: e for e in self.index.find_entities(list(names), spaces)}
+            pool.update({e.id: e for e in changes.entities.values()
+                         if e.space in spaces and names & {normalize(n) for n in e.names()}})
+            same = sorted((e for e in pool.values() if e.type == entity_type), key=lambda e: e.space != space)
+            if same:
+                entity = same[0].model_copy(deep=True)
+            else:
+                entity = Entity(id=entity_id_for(space, entity_type, name), name=name, type=entity_type, space=space,
+                                sync_remote=event.privacy_mode == "normal")
+            before = entity.model_dump(exclude={"updated_at"})
+            # A private turn may use a shared entity but never adds its words to it.
+            if event.privacy_mode == "normal" or not entity.sync_remote:
+                known = {normalize(n) for n in entity.names()}
+                for alias in [name, *aliases]:
+                    if normalize(alias) not in known and len(entity.aliases) < 10:
+                        entity.aliases.append(alias)
+                        known.add(normalize(alias))
+                if not entity.description:
+                    entity.description = truncate(_norm(str(item.get("description") or "")), 120)
+                entity.sync_remote = entity.sync_remote or event.privacy_mode == "normal"
+            if entity.model_dump(exclude={"updated_at"}) != before or entity.id not in pool:
+                changes.entities[entity.id] = entity
+            ids.append(entity.id)
+        return list(dict.fromkeys(ids))
+
+    @staticmethod
+    def _confidence(proposal: dict) -> float:
+        value = proposal.get("confidence", 0.8)
+        return min(1.0, max(0.0, float(value))) if isinstance(value, (int, float)) else 0.8
+
+    @staticmethod
+    def _merge_evidence(memory: Memory, evidence: list[Evidence], keywords: Any = None) -> None:
+        seen = {(e.event_id, e.revision, e.quote) for e in memory.evidence}
+        for item in evidence:
+            if (item.event_id, item.revision, item.quote) not in seen:
+                memory.evidence.append(item)
+        memory.evidence = memory.evidence[-20:]
+        if isinstance(keywords, list):
+            memory.keywords = list(dict.fromkeys([*memory.keywords, *[str(k)[:40] for k in keywords if k]]))[:16]
+
+    def _new_memory(self, event: SourceEvent, proposal: dict, content: str, epistemic: Epistemic, conditions: str,
+                    evidence: list[Evidence], model_version: str) -> Memory:
+        memory_type = str(proposal.get("type") or "fact").lower()
+        memory_type = memory_type if memory_type in MEMORY_TYPES else "fact"
+        space = "user/shared" if proposal.get("scope") == "user" or not event.project_id else event.space
+        valid_to = proposal.get("valid_to")
+        valid_to = valid_to if isinstance(valid_to, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", valid_to) else None
+        keywords = [str(k)[:40] for k in proposal.get("keywords", []) if k] if isinstance(proposal.get("keywords"), list) else []
+        return Memory(
+            id=memory_id_for(space, content),
+            type=memory_type,
+            content=content,
+            space=space,
+            project_id=event.project_id if space != "user/shared" else "",
+            epistemic=epistemic,
+            confidence=self._confidence(proposal),
+            conditions=conditions,
+            valid_to=valid_to,
+            evidence=evidence,
+            relations=[Relation(type="derived_from", target_id=event.event_id)],
+            keywords=keywords[:12],
+            source_agent=event.agent_id,
+            model_version=model_version,
+            sync_remote=event.privacy_mode != "local_only",
+            is_temporary=bool(proposal.get("is_temporary")),
+        )
+
+    # ================================================================== commit plumbing
+    def _commit(self, changes: Changes, *, kind: str, actor: str, event_refs: Iterable[str] = (),
+                commit_id: str | None = None, model_version: str = "", sync_remote: bool = True,
+                reason: str = "") -> tuple[CognitiveCommit, list[MemoryRevision]]:
+        with self.repository.transaction():
+            return self._commit_locked(changes, kind, actor, list(event_refs), commit_id, model_version, sync_remote, reason)
+
+    def _relocate_memory_storage(self, current: Memory, updated: Memory) -> None:
+        """Move current/revision JSON together when repository privacy paths change."""
+        if current.sync_remote == updated.sync_remote:
+            return
+        old_memory_base = "memories" if current.sync_remote else "private_memories"
+        new_memory_base = "private_memories" if current.sync_remote else "memories"
+        old_revision_base = "revisions" if current.sync_remote else "private_revisions"
+        new_revision_base = "private_revisions" if current.sync_remote else "revisions"
+        old_memory = self.repository.root / old_memory_base / f"{current.id}.json"
+        new_memory = self.repository.root / new_memory_base / f"{current.id}.json"
+        if old_memory.exists():
+            new_memory.parent.mkdir(parents=True, exist_ok=True)
+            old_memory.replace(new_memory)
+        old_revisions = self.repository.root / old_revision_base / current.id
+        new_revisions = self.repository.root / new_revision_base / current.id
+        if old_revisions.exists():
+            new_revisions.mkdir(parents=True, exist_ok=True)
+            for path in old_revisions.glob("*.json"):
+                path.replace(new_revisions / path.name)
+            old_revisions.rmdir()
+
+    def _commit_locked(self, changes: Changes, kind: str, actor: str, event_refs: list[str], commit_id: str | None,
+                       model_version: str, sync_remote: bool, reason: str) -> tuple[CognitiveCommit, list[MemoryRevision]]:
+        revisions: list[MemoryRevision] = []
+        if kind == "consolidate":
+            conflicts = []
+            for memory_id, base_revision in changes.base_revisions.items():
+                current = self.repository.get_memory(memory_id)
+                current_revision = current.revision if current else None
+                if current_revision != base_revision:
+                    conflicts.append(memory_id)
+            if conflicts:
+                # Model proposals are based on one snapshot. Skip the whole staged batch
+                # rather than partially applying merges to memories that have since changed.
+                changes.items.clear()
+                changes.summary.clear()
+                self.runtime.audit("cognitive.consolidate.conflict", {"memory_ids": sorted(conflicts), "actor": actor})
+        if not changes:
+            changes.entities.clear()
+        for entity in changes.entities.values():
+            entity.updated_at = utcnow()
+            self.repository.put_entity(entity)
+        for memory, why in changes.items.values():
+            current = self.repository.get_memory(memory.id)
+            memory.revision = current.revision + 1 if current else 1
+            if current:
+                memory.created_at = current.created_at
+            memory.updated_at = utcnow()
+            memory.policy_version = POLICY_VERSION
+            revision = MemoryRevision(
+                id=stable_id("rev", memory.id, str(memory.revision), content_hash(memory.model_dump(mode="json"))),
+                memory_id=memory.id, revision=memory.revision,
+                base_revision=current.revision if current else None,
+                reason=reason or OP_LABELS.get(why, why), memory=memory, actor=actor,
+            )
+            self.repository.put_revision(revision)
+            if current:
+                self._relocate_memory_storage(current, memory)
+            self.repository.put_memory(memory)
+            revisions.append(revision)
+        summary = dict(changes.summary)
+        commit = CognitiveCommit(
+            id=commit_id or stable_id("cog", kind, actor, iso_now(), *sorted(changes.items)),
+            kind=kind, event_refs=event_refs, memory_ids=list(changes.items), revision_ids=[r.id for r in revisions],
+            summary=summary, actor=actor, model_version=model_version,
+            sync_remote=sync_remote and all(memory.sync_remote for memory, _ in changes.items.values()),
+        )
+        self.repository.put_commit(commit)
+        if not changes and kind == "extract":
+            # Most turns hold nothing worth remembering; the record rides along with the next commit.
+            for key in event_refs:
+                self.index.mark_event_processed(key)
+            return commit, revisions
+        label = "、".join(f"{OP_LABELS.get(k, k)} {v}" for k, v in summary.items()) or "无记忆变化"
+        title = {"extract": "认知提交", "explicit": "显式记忆", "consolidate": "睡眠整理", "revise": "修订"}.get(kind, kind)
+        commit.repository_head = self.repository.commit(
+            f"{title}：{label}" + (f"（{reason}）" if reason else ""), author=actor,
+            trailers={"Kind": kind, "Events": ", ".join(event_refs)[:500], "Memories": ", ".join(changes.items)[:800],
+                      "Model": model_version},
+        )
+        for entity in changes.entities.values():
+            self.index.upsert_entity(entity)
+        for memory, _ in changes.items.values():
+            self.index.upsert_memory(memory)
+        for key in event_refs:
+            self.index.mark_event_processed(key)
+        self.index.set_watermark(commit.repository_head)
+        self.runtime.audit(f"cognitive.{kind}", {"commit_id": commit.id, "summary": summary, "actor": actor})
+        return commit, revisions
+
+    def _reindex(self, memory_ids: Iterable[str]) -> None:
+        for memory_id in memory_ids:
+            memory = self.repository.get_memory(memory_id)
+            if memory:
+                self.index.upsert_memory(memory)
+
+    # ================================================================== explicit memory
+    @_locked
+    def remember(self, agent_id: str, content: str, space: str, project_id: str = "", session_id: str = "manual",
+                 memory_type: str = "fact", device_id: str = "") -> CognitiveCommit:
+        content = redact_text(_norm(content))
+        if not content:
+            raise CognitiveError("content is empty")
+        event = SourceEvent(
+            event_id=stable_id("evt", agent_id, session_id, "explicit", content, iso_now()),
+            agent_id=agent_id, session_id=session_id, space=space, project_id=project_id, device_id=device_id,
+            occurred_at=utcnow(), user_text=content, kind="explicit",
+        )
+        self.ingest_many([event], author=agent_id, commit=False)
+        changes = Changes(self.repository)
+        evidence = [Evidence(event_id=event.event_id, revision=event.revision, role="user", quote=content[:400])]
+        memory_id = memory_id_for(space, content)
+        existing = self.repository.get_memory(memory_id)
+        if existing is not None and existing.status in RECALLABLE:
+            updated = existing.model_copy(deep=True)
+            self._merge_evidence(updated, evidence)
+            changes.put(updated, "support")
+        else:
+            memory_type = memory_type if memory_type in MEMORY_TYPES else "fact"
+            memory = Memory(
+                id=memory_id, type=memory_type,
+                content=content, space=space, project_id=project_id, epistemic=Epistemic.explicit, confidence=1.0,
+                evidence=evidence, relations=[Relation(type="derived_from", target_id=event.event_id)], source_agent=agent_id,
+            )
+            if existing is not None:
+                memory.created_at = existing.created_at
+            changes.put(memory, "explicit")
+        return self._commit(changes, kind="explicit", actor=agent_id, event_refs=[event.key])[0]
+
+    # ================================================================== corrections
+    @_locked
+    def revise(self, memory_id: str, actor: str, reason: str, content: str | None = None,
+               status: MemoryStatus | None = None, base_revision: int | None = None,
+               conditions: str | None = None) -> MemoryRevision:
+        current = self.repository.get_memory(memory_id)
+        if current is None:
+            raise CognitiveError(f"Memory not found: {memory_id}")
+        if base_revision is not None and current.revision != base_revision:
+            raise CognitiveError(f"Revision conflict: expected {base_revision}, current {current.revision}")
+        updated = current.model_copy(deep=True)
+        if content is not None and _norm(content):
+            updated.content = redact_text(_norm(content))
+            updated.epistemic = Epistemic.explicit
+        if conditions is not None:
+            updated.conditions = _norm(conditions)
+        if status is not None:
+            updated.status = status
+            updated.status_reason = reason
+        changes = Changes(self.repository)
+        changes.put(updated, "revise")
+        _, revisions = self._commit(changes, kind="revise", actor=actor, reason=reason)
+        return revisions[0]
+
+    @_locked
+    def deprecate(self, memory_id: str, actor: str, reason: str = "用户弃用") -> list[MemoryRevision]:
+        current = self.repository.get_memory(memory_id)
+        if current is None:
+            raise CognitiveError(f"Memory not found: {memory_id}")
+        changes = Changes(self.repository)
+        deprecated = current.model_copy(deep=True)
+        deprecated.status, deprecated.status_reason = MemoryStatus.deprecated, reason
+        changes.put(deprecated, "deprecate")
+        self._cascade(changes, [memory_id])
+        return self._commit(changes, kind="revise", actor=actor, reason=reason)[1]
+
+    @_locked
+    def deprecate_event(self, event_id: str, actor: str, reason: str = "来源对话被弃用") -> list[MemoryRevision]:
+        event = self.repository.get_event(event_id)
+        if event is None:
+            raise CognitiveError(f"Event not found: {event_id}")
+        self._put_event_deprecation(event, reason, actor)
+        self.index.mark_event_deprecated(event_id)
+        gone = self._deprecated_events()
+        changes = Changes(self.repository)
+        fully: list[str] = []
+        for memory in self.index.memories_citing_event(event_id):
+            if memory.status not in RECALLABLE:
+                continue
+            updated = memory.model_copy(deep=True)
+            if memory.event_ids() - gone:
+                updated.status, updated.status_reason = MemoryStatus.review, f"部分来源被弃用：{event_id}"
+                changes.put(updated, "review")
+            else:
+                updated.status, updated.status_reason = MemoryStatus.deprecated, f"全部来源被弃用：{event_id}"
+                changes.put(updated, "deprecate")
+                fully.append(memory.id)
+        self._cascade(changes, fully)
+        return self._commit(changes, kind="revise", actor=actor, reason=reason,
+                            sync_remote=event.privacy_mode == "normal")[1]
+
+    def _cascade(self, changes: Changes, roots: list[str]) -> None:
+        """Memories consolidated from deprecated memories are deprecated (all sources gone) or reviewed."""
+        frontier = list(roots)
+        visited: set[str] = set()
+        while frontier:
+            source_id = frontier.pop()
+            if source_id in visited:
+                continue
+            visited.add(source_id)
+            for dependent_id in self.index.dependents(source_id):
+                dependent = changes.current(dependent_id)
+                if dependent is None or dependent.status not in RECALLABLE:
+                    continue
+                alive = [s for s in dependent.derived_from
+                         if (m := changes.current(s)) is not None and m.status in RECALLABLE]
+                updated = dependent.model_copy(deep=True)
+                if alive:
+                    updated.status, updated.status_reason = MemoryStatus.review, f"来源 {source_id} 被弃用"
+                    changes.put(updated, "review")
+                else:
+                    updated.status, updated.status_reason = MemoryStatus.deprecated, "全部来源被弃用"
+                    changes.put(updated, "deprecate")
+                    if dependent_id not in visited:
+                        frontier.append(dependent_id)
+
+    @_locked
+    def undo(self, memory_id: str, actor: str) -> MemoryRevision:
+        revisions = self.repository.list_revisions(memory_id)
+        if len(revisions) < 2:
+            raise CognitiveError("No previous revision to restore")
+        restored = revisions[-2].memory.model_copy(deep=True)
+        restored.status_reason = f"撤销第 {revisions[-1].revision} 版的修改"
+        changes = Changes(self.repository)
+        changes.put(restored, "undo")
+        return self._commit(changes, kind="revise", actor=actor, reason=restored.status_reason)[1][0]
+
+    # ================================================================== consolidation ("sleep")
+    async def consolidate(self, actor: str | None = None) -> dict[str, Any]:
+        actor = actor or self.system_author
+        if not self.gateway.configured("consolidate"):
+            return {"status": "skipped", "reason": "no_model"}
+        settings = self.runtime.settings()["consolidate"]
+        local_model = self._model_is_local("consolidate")
+        since = self.runtime.get_config("last_consolidated_at", "")
+        recent = self.index.memories_updated_since(since, [s.value for s in RECALLABLE])
+        recent += self.index.memories_updated_since("", [MemoryStatus.review.value])
+        by_space: dict[tuple[str, bool], dict[str, Memory]] = {}
+        for memory in recent:
+            if not local_model and not memory.sync_remote:
+                continue
+            if memory.source_agent == actor and memory.layer == "core" and memory.status != MemoryStatus.review:
+                continue
+            by_space.setdefault((memory.space, memory.sync_remote), {})[memory.id] = memory
+        changes = Changes(self.repository)
+        spaces_done = 0
+        for (space, sync_remote), memories in by_space.items():
+            batch = list(memories.values())[-settings["max_memories"]:]
+            pool: dict[str, Memory] = {m.id: m for m in batch}
+            for memory in batch:
+                vector = self.vector_for_memory(memory) if self.vector_for_memory else None
+                for hit in self.recaller.search(memory.searchable_text(), [space], limit=settings["related_k"], vector=vector):
+                    if hit.memory.sync_remote == sync_remote:
+                        pool.setdefault(hit.memory.id, hit.memory)
+            if len(pool) < 2 and not any(m.status == MemoryStatus.review for m in pool.values()):
+                continue
+            project = self.repository.get_project(space.removeprefix("project/")) if space.startswith("project/") else None
+            payload = {
+                "NOW": datetime.now().astimezone().isoformat(timespec="minutes"),
+                "PROJECT": project.name if project else "",
+                "MEMORIES": [
+                    {"id": m.id, "type": m.type, "content": m.content, "conditions": m.conditions, "status": m.status.value,
+                     "layer": m.layer, "updated": m.updated_at.date().isoformat(), "sources": [m.source_agent],
+                     "evidence_count": len(m.evidence)}
+                    for m in list(pool.values())[:100]
+                ],
+            }
+            result = await self.gateway.generate_json("consolidate", load_prompt("consolidate", self.home), payload)
+            if isinstance(result, dict):
+                self._apply_consolidation(changes, result, pool, space, actor)
+            spaces_done += 1
+        commit = None
+        if changes:
+            commit, _ = self._commit(changes, kind="consolidate", actor=actor,
+                                     model_version=self.gateway.active_model_version("consolidate"),
+                                     reason=f"{datetime.now().date().isoformat()}")
+        self.runtime.set_config("last_consolidated_at", iso_now())
+        return {"status": "ok", "spaces": spaces_done, "summary": dict(changes.summary), "commit": commit.id if commit else None}
+
+    def _apply_consolidation(self, changes: Changes, result: dict, pool: dict[str, Memory], space: str, actor: str) -> None:
+        def get(memory_id: Any) -> Memory | None:
+            if not isinstance(memory_id, str) or memory_id not in pool:
+                return None
+            return changes.items[memory_id][0] if memory_id in changes.items else pool[memory_id]
+
+        for merge in result.get("merges") or []:
+            if not isinstance(merge, dict):
+                continue
+            keep = get(merge.get("keep_id"))
+            duplicates = [m for d in merge.get("duplicate_ids") or [] if (m := get(d)) is not None and m.id != getattr(keep, "id", None)]
+            if keep is None or keep.status not in RECALLABLE or not duplicates:
+                continue
+            kept = keep.model_copy(deep=True)
+            if _norm(str(merge.get("content") or "")):
+                kept.content = _norm(str(merge["content"]))
+            for duplicate in duplicates:
+                self._merge_evidence(kept, duplicate.evidence, duplicate.keywords)
+                kept.derived_from = list(dict.fromkeys([*kept.derived_from, *duplicate.derived_from]))
+                kept.entities = list(dict.fromkeys([*kept.entities, *duplicate.entities]))
+                kept.relations.append(Relation(type="supersedes", target_id=duplicate.id, note="merge"))
+                merged = duplicate.model_copy(deep=True)
+                merged.status, merged.status_reason = MemoryStatus.superseded, f"合并到 {kept.id}"
+                changes.put(merged, "superseded")
+            changes.put(kept, "merge")
+
+        for insight in result.get("insights") or []:
+            if not isinstance(insight, dict):
+                continue
+            sources = [m for i in insight.get("derived_from") or [] if (m := get(i)) is not None and m.status in RECALLABLE]
+            content = _norm(str(insight.get("content") or ""))
+            if len(sources) < 2 or not content:
+                continue
+            memory_type = str(insight.get("type") or "insight").lower()
+            memory_type = memory_type if memory_type in MEMORY_TYPES else "insight"
+            memory = Memory(
+                id=memory_id_for(space, content), type=memory_type, content=content, space=space, project_id=sources[0].project_id, layer="core",
+                epistemic=Epistemic.inferred, confidence=self._confidence(insight),
+                conditions=_norm(str(insight.get("conditions") or ""))[:300],
+                derived_from=[s.id for s in sources],
+                entities=list(dict.fromkeys(e for s in sources for e in s.entities)),
+                evidence=[Evidence(event_id=s.id, role="memory", quote=truncate(s.content, 200)) for s in sources[:6]],
+                keywords=[str(k)[:40] for k in insight.get("keywords") or [] if k][:12] if isinstance(insight.get("keywords"), list) else [],
+                source_agent=actor, sync_remote=all(s.sync_remote for s in sources),
+            )
+            if changes.current(memory.id) is None:
+                changes.put(memory, "insight")
+
+        for expire in result.get("expire") or []:
+            memory = get(expire.get("id")) if isinstance(expire, dict) else None
+            valid_to = expire.get("valid_to") if isinstance(expire, dict) else None
+            if memory is not None and isinstance(valid_to, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", valid_to):
+                updated = memory.model_copy(deep=True)
+                updated.valid_to = valid_to
+                changes.put(updated, "expire")
+
+        for dispute in result.get("disputes") or []:
+            members = [m for i in (dispute.get("ids") or [] if isinstance(dispute, dict) else []) if (m := get(i)) is not None]
+            if len(members) < 2:
+                continue
+            for memory in members:
+                if memory.status == MemoryStatus.active:
+                    updated = memory.model_copy(deep=True)
+                    updated.status, updated.status_reason = MemoryStatus.disputed, truncate(str(dispute.get("reason") or "整理时发现矛盾"), 200)
+                    changes.put(updated, "dispute")
+
+        for review in result.get("reviews") or []:
+            memory = get(review.get("id")) if isinstance(review, dict) else None
+            if memory is None or memory.status != MemoryStatus.review:
+                continue
+            updated = memory.model_copy(deep=True)
+            if review.get("decision") == "deprecate":
+                updated.status, updated.status_reason = MemoryStatus.deprecated, truncate(str(review.get("reason") or "复核后弃用"), 200)
+                changes.put(updated, "deprecate")
+                self._cascade(changes, [updated.id])
+            else:
+                updated.status, updated.status_reason = MemoryStatus.active, truncate(str(review.get("reason") or "复核后保留"), 200)
+                changes.put(updated, "keep")

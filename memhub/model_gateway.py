@@ -1,0 +1,481 @@
+"""Model access for extraction and consolidation.
+
+Two provider kinds:
+- "openai": any OpenAI-compatible HTTP API (DeepSeek, OpenAI, Ollama, vLLM, ...).
+- "cli": borrow an installed agent's own model in headless mode (`claude -p`, `codex exec`),
+  for users with a subscription but no API key. Child processes run with MEMHUB_DISABLE=1 so
+  their own memory hooks do not capture the extraction prompt.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import signal
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal, TYPE_CHECKING
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from .runtime import RuntimeStore
+
+CHAT_PURPOSES = frozenset({"extract", "consolidate"})
+PURPOSES = CHAT_PURPOSES | {"embedding"}
+PURPOSE_ALIASES = {"sleep": "consolidate", "deep": "consolidate"}
+REDACTED = "[REDACTED]"
+PROMPT_DIR = Path(__file__).parent / "prompts"
+
+# Ready-made providers so a beginner only needs to paste a key (or nothing, for CLI presets).
+PRESETS: dict[str, dict[str, Any]] = {
+    "ark": {"name": "火山引擎方舟", "api_type": "openai", "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+            "model": "deepseek-v4-1-flash-261017", "embedding_model": "doubao-embedding-vision-251215", "needs_key": True},
+    "deepseek": {"name": "DeepSeek", "api_type": "openai", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "needs_key": True},
+    "openai": {"name": "OpenAI", "api_type": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini",
+               "embedding_model": "text-embedding-3-small", "needs_key": True},
+    "qwen": {"name": "通义千问", "api_type": "openai", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus",
+             "embedding_model": "text-embedding-v4", "needs_key": True},
+    "ollama": {"name": "Ollama（本机）", "api_type": "openai", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "needs_key": False},
+    "claude-cli": {"name": "Claude Code（借用订阅）", "api_type": "cli", "command": ["claude", "-p", "--output-format", "text"], "model": "", "needs_key": False},
+    "codex-cli": {"name": "Codex（借用订阅）", "api_type": "cli", "command": ["codex", "exec", "--skip-git-repo-check", "-"], "model": "", "needs_key": False},
+}
+
+
+class ModelGatewayError(RuntimeError):
+    """Base error that never includes model prompts or response bodies."""
+
+
+class ModelGatewayConfigError(ModelGatewayError):
+    pass
+
+
+class ModelNotConfigured(ModelGatewayConfigError):
+    pass
+
+
+class ModelGatewayBudgetError(ModelGatewayError):
+    pass
+
+
+class ModelGatewayHTTPError(ModelGatewayError):
+    pass
+
+
+class ModelGatewayResponseError(ModelGatewayError):
+    pass
+
+
+class ProviderConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    id: str = Field(min_length=1)
+    name: str = ""
+    base_url: str = ""
+    model: str = ""
+    api_type: Literal["openai", "cli"] = "openai"
+    command: list[str] = Field(default_factory=list)
+    secret_ref: str = ""
+
+    @field_validator("api_type", mode="before")
+    @classmethod
+    def normalize_api_type(cls, value: Any) -> Any:
+        return "openai" if value in {"openai_compatible", "openai-compatible"} else value
+
+    @model_validator(mode="after")
+    def validate_endpoint(self) -> "ProviderConfig":
+        self.name = self.name or self.id
+        if self.api_type == "cli":
+            if not self.command:
+                raise ValueError("a CLI provider requires command")
+            return self
+        if not self.model:
+            raise ValueError("an OpenAI-compatible provider requires model")
+        parsed = urlsplit(self.base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("base_url must be an absolute HTTP(S) URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("base_url cannot contain credentials, a query, or a fragment")
+        self.base_url = self.base_url.rstrip("/")
+        return self
+
+
+class PurposeConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    provider_id: str = Field(min_length=1)
+    model: str = ""
+
+
+class BudgetConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    daily_calls: int | None = Field(default=None, ge=0)
+    daily_tokens: int | None = Field(default=None, ge=0)
+
+
+@dataclass(frozen=True)
+class _Route:
+    provider: ProviderConfig
+    model: str
+
+    @property
+    def version(self) -> str:
+        return f"{self.provider.id}/{self.model}" if self.model else self.provider.id
+
+
+@dataclass(frozen=True)
+class _Reservation:
+    date: str
+    estimated_tokens: int
+
+
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----", re.DOTALL)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"(?:sk|rk|pk)-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|mem_[A-Za-z0-9_-]{20,}"
+    r")\b"
+)
+_SECRET_FIELD = (
+    r"(?:api[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"authorization|secret(?:[_-]?key|[_-]?access[_-]?key)?|client[_-]?secret|"
+    r"password|passwd|token|private[_-]?key|credentials?)"
+)
+_ASSIGNMENT_RE = re.compile(
+    r"(?ix)(?P<prefix>(?<![a-z0-9_])[\"']?(?:[a-z0-9]+[_-])*" + _SECRET_FIELD +
+    r"[\"']?\s*[:=]\s*)(?:\"(?P<double>[^\"\r\n]+)\"|'(?P<single>[^'\r\n]+)'|(?P<bare>[^\s\"',;}{]+))"
+)
+_SECRET_KEY_MARKERS = frozenset({
+    "apikey", "accesskey", "accesstoken", "refreshtoken", "authtoken", "authorization",
+    "secret", "secretkey", "secretaccesskey", "clientsecret", "password", "passwd", "token",
+    "privatekey", "credential", "credentials",
+})
+
+
+def _redact_assignment(match: re.Match[str]) -> str:
+    if match.group("double") is not None:
+        value = f'"{REDACTED}"'
+    elif match.group("single") is not None:
+        value = f"'{REDACTED}'"
+    else:
+        value = REDACTED
+    return match.group("prefix") + value
+
+
+def _secret_key(key: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    return any(normalized == marker or normalized.endswith(marker) for marker in _SECRET_KEY_MARKERS)
+
+
+def redact_text(value: str) -> str:
+    value = _PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", value)
+    value = _BEARER_RE.sub("Bearer [REDACTED]", value)
+    value = _TOKEN_RE.sub(REDACTED, value)
+    return _ASSIGNMENT_RE.sub(_redact_assignment, value)
+
+
+def redact_data(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, (list, tuple)):
+        return [redact_data(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): REDACTED if _secret_key(str(k)) else redact_data(v) for k, v in value.items()}
+    return value
+
+
+def _usage_counts(data: dict[str, Any]) -> tuple[int, int]:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0
+
+    def count(name: str) -> int:
+        value = usage.get(name, 0)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    return count("prompt_tokens"), count("completion_tokens")
+
+
+def decode_json_content(content: Any) -> Any:
+    if not isinstance(content, str) or not content.strip():
+        raise ModelGatewayResponseError("model returned no JSON content")
+    text = content.strip()
+    fence = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence.group(1)
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        try:
+            return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass
+    raise ModelGatewayResponseError("model returned invalid JSON")
+
+
+def load_prompt(name: str, home: Path | None = None) -> str:
+    """User copies in <home>/prompts/<name>.md take precedence over the shipped defaults."""
+    if home is not None:
+        custom = home / "prompts" / f"{name}.md"
+        if custom.is_file():
+            return custom.read_text(encoding="utf-8")
+    return (PROMPT_DIR / f"{name}.md").read_text(encoding="utf-8")
+
+
+def normalize_purpose(purpose: str) -> str:
+    return PURPOSE_ALIASES.get(purpose, purpose)
+
+
+async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
+    """Kill the whole CLI process group and drain its pipes so no child is left running."""
+    if process.returncode is None:
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                process.kill()
+            except (ProcessLookupError, OSError):
+                pass
+    # communicate() both drains any remaining pipe data and waits for the child to be reaped.
+    await process.communicate()
+
+
+class ModelGateway:
+    def __init__(self, store: RuntimeStore, *, client: httpx.AsyncClient | None = None, timeout: float = 120.0,
+                 cli_timeout: float = 300.0) -> None:
+        self.store = store
+        self._client = client
+        self._owns_client = client is None
+        self._timeout = timeout
+        self._cli_timeout = cli_timeout
+        self._budget_lock = asyncio.Lock()
+
+    async def aclose(self) -> None:
+        if self._owns_client and self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        # An AsyncClient is bound to the loop it was first used on; CLI commands may run several loops.
+        loop = asyncio.get_running_loop()
+        if self._client is None or (self._owns_client and getattr(self, "_client_loop", None) is not loop):
+            if self._owns_client or self._client is None:
+                self._client = httpx.AsyncClient(timeout=self._timeout)
+                self._owns_client = True
+            self._client_loop = loop
+        return self._client
+
+    # ------------------------------------------------------------------ configuration
+    def _providers(self) -> dict[str, ProviderConfig]:
+        raw = self.store.get_config("model_providers", []) or []
+        try:
+            providers = TypeAdapter(list[ProviderConfig]).validate_python(raw)
+        except ValidationError as exc:
+            raise ModelGatewayConfigError("model_providers is invalid") from exc
+        result: dict[str, ProviderConfig] = {}
+        for provider in providers:
+            if provider.id in result:
+                raise ModelGatewayConfigError("provider ids must be unique")
+            result[provider.id] = provider
+        return result
+
+    def _purposes(self) -> dict[str, Any]:
+        raw = self.store.get_config("model_purposes", {}) or {}
+        if not isinstance(raw, dict):
+            raise ModelGatewayConfigError("model_purposes must be an object")
+        return {normalize_purpose(k): v for k, v in raw.items()}
+
+    def configured(self, purpose: str) -> bool:
+        try:
+            self._route(purpose)
+            return True
+        except ModelGatewayError:
+            return False
+
+    def _route(self, purpose: str) -> _Route:
+        purpose = normalize_purpose(purpose)
+        if purpose not in PURPOSES:
+            raise ModelGatewayConfigError(f"unknown model purpose: {purpose}")
+        purposes = self._purposes()
+        if purpose not in purposes and purpose == "consolidate" and "extract" in purposes:
+            purposes[purpose] = purposes["extract"]
+        if purpose not in purposes:
+            raise ModelNotConfigured(f"no model configured for '{purpose}'")
+        try:
+            selected = PurposeConfig.model_validate(purposes[purpose])
+        except ValidationError as exc:
+            raise ModelGatewayConfigError(f"model_purposes.{purpose} is invalid") from exc
+        provider = self._providers().get(selected.provider_id)
+        if provider is None:
+            raise ModelGatewayConfigError(f"unknown provider for purpose '{purpose}'")
+        return _Route(provider, selected.model or provider.model)
+
+    def active_model_version(self, purpose: str) -> str:
+        return self._route(purpose).version
+
+    # ------------------------------------------------------------------ budget
+    def _today(self) -> str:
+        return datetime.now(timezone.utc).date().isoformat()
+
+    def _budget(self) -> BudgetConfig:
+        try:
+            return BudgetConfig.model_validate(self.store.get_config("model_budget", {}) or {})
+        except ValidationError as exc:
+            raise ModelGatewayConfigError("model_budget is invalid") from exc
+
+    def _usage(self, date: str) -> dict[str, Any]:
+        value = self.store.get_config("model_usage", {}) or {}
+        if not isinstance(value, dict) or value.get("date") != date:
+            return {"date": date, "calls": 0, "tokens": 0}
+        calls, tokens = value.get("calls", 0), value.get("tokens", 0)
+        return {"date": date, "calls": calls if isinstance(calls, int) and calls >= 0 else 0,
+                "tokens": tokens if isinstance(tokens, int) and tokens >= 0 else 0}
+
+    async def _reserve(self, estimated_tokens: int) -> _Reservation:
+        budget, date = self._budget(), self._today()
+        async with self._budget_lock:
+            usage = self._usage(date)
+            if budget.daily_calls is not None and usage["calls"] + 1 > budget.daily_calls:
+                raise ModelGatewayBudgetError("daily model call budget exceeded")
+            if budget.daily_tokens is not None and usage["tokens"] + estimated_tokens > budget.daily_tokens:
+                raise ModelGatewayBudgetError("daily model token budget exceeded")
+            usage["calls"] += 1
+            usage["tokens"] += estimated_tokens
+            self.store.set_config("model_usage", usage)
+        return _Reservation(date, estimated_tokens)
+
+    async def _settle(self, reservation: _Reservation, actual_tokens: int) -> None:
+        async with self._budget_lock:
+            usage = self._usage(reservation.date)
+            usage["tokens"] = max(0, usage["tokens"] - reservation.estimated_tokens + actual_tokens)
+            self.store.set_config("model_usage", usage)
+
+    # ------------------------------------------------------------------ transports
+    async def _post(self, purpose: str, route: _Route, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        provider = route.provider
+        api_key = self.store.get_secret(provider.secret_ref) if provider.secret_ref else ""
+        if provider.secret_ref and not api_key:
+            raise ModelGatewayConfigError(f"secret '{provider.secret_ref}' is not configured")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        safe_body = redact_data(body)
+        estimated = max(1, (len(json.dumps(safe_body, ensure_ascii=False, default=str)) + 3) // 4)
+        reservation = await self._reserve(estimated)
+        started = time.perf_counter()
+        try:
+            response = await self._get_client().post(f"{provider.base_url}{path}", headers=headers, json=safe_body)
+            if response.is_error:
+                raise ModelGatewayHTTPError(f"provider '{provider.id}' returned HTTP {response.status_code}")
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ModelGatewayResponseError("provider returned a non-object response")
+        except Exception as exc:
+            await self._settle(reservation, 0)
+            error = str(exc) if isinstance(exc, ModelGatewayError) else type(exc).__name__
+            self.store.log_model_call(purpose, provider.id, route.model, False, (time.perf_counter() - started) * 1000, error=error[:300])
+            if isinstance(exc, ModelGatewayError):
+                raise
+            raise ModelGatewayHTTPError(f"provider '{provider.id}' request failed ({type(exc).__name__})") from exc
+        input_tokens, output_tokens = _usage_counts(data)
+        await self._settle(reservation, input_tokens + output_tokens if isinstance(data.get("usage"), dict) else estimated)
+        self.store.log_model_call(purpose, provider.id, route.model, True, (time.perf_counter() - started) * 1000, input_tokens, output_tokens)
+        return data
+
+    async def _run_cli(self, purpose: str, route: _Route, prompt: str) -> str:
+        provider = route.provider
+        command = list(provider.command)
+        if not shutil.which(command[0]):
+            raise ModelGatewayConfigError(f"command '{command[0]}' was not found on PATH")
+        if route.model and command[0] == "claude":
+            command += ["--model", route.model]
+        if route.model and command[0] == "codex":
+            command[2:2] = ["-m", route.model]
+        estimated = max(1, (len(prompt) + 3) // 4)
+        reservation = await self._reserve(estimated)
+        env = dict(os.environ, MEMHUB_DISABLE="1")
+        started = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="memhub-model-") as workdir:
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *command, cwd=workdir, env=env,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    start_new_session=os.name == "posix",
+                )
+                try:
+                    stdout, _ = await asyncio.wait_for(
+                        process.communicate(prompt.encode("utf-8")), timeout=self._cli_timeout,
+                    )
+                except BaseException:
+                    # wait_for cancels communicate() on timeout; explicitly kill and reap the CLI.
+                    await _kill_and_reap(process)
+                    raise
+                if process.returncode:
+                    raise ModelGatewayHTTPError(f"provider '{provider.id}' exited with status {process.returncode}")
+            except Exception as exc:
+                await self._settle(reservation, 0)
+                error = str(exc) if isinstance(exc, ModelGatewayError) else type(exc).__name__
+                self.store.log_model_call(purpose, provider.id, route.model, False, (time.perf_counter() - started) * 1000, error=error[:300])
+                if isinstance(exc, ModelGatewayError):
+                    raise
+                raise ModelGatewayHTTPError(f"provider '{provider.id}' failed ({type(exc).__name__})") from exc
+        text = stdout.decode("utf-8", "replace")
+        await self._settle(reservation, estimated + len(text) // 4)
+        self.store.log_model_call(purpose, provider.id, route.model, True, (time.perf_counter() - started) * 1000, estimated, len(text) // 4)
+        return text
+
+    # ------------------------------------------------------------------ public API
+    async def test_connection(self, purpose: str) -> dict[str, Any]:
+        purpose = normalize_purpose(purpose)
+        route = self._route(purpose)
+        if route.provider.api_type == "cli":
+            await self._run_cli(purpose, route, "Reply with the single word OK.")
+        else:
+            await self._post(purpose, route, "/chat/completions", {
+                "model": route.model, "messages": [{"role": "user", "content": "Respond with OK."}],
+                "temperature": 0, "max_tokens": 4,
+            })
+        return {"ok": True, "mode": route.provider.api_type, "purpose": purpose, "provider": route.provider.id, "model": route.model}
+
+    async def generate_json(self, purpose: str, system: str, payload: Any) -> Any:
+        purpose = normalize_purpose(purpose)
+        if purpose not in CHAT_PURPOSES:
+            raise ModelGatewayConfigError("generate_json requires the extract or consolidate purpose")
+        route = self._route(purpose)
+        user = json.dumps(redact_data(payload), ensure_ascii=False, default=str)
+        if route.provider.api_type == "cli":
+            prompt = redact_text(system) + "\n\n# 输入\n\n" + user + "\n\n只输出一个 JSON 对象，不要任何解释。"
+            return decode_json_content(await self._run_cli(purpose, route, prompt))
+        data = await self._post(purpose, route, "/chat/completions", {
+            "model": route.model,
+            "messages": [{"role": "system", "content": redact_text(system)}, {"role": "user", "content": user}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0,
+        })
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ModelGatewayResponseError("provider response has no chat completion content") from exc
+        return decode_json_content(content)
