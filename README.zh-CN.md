@@ -228,8 +228,8 @@ memhub/
 需要 Python 3.12+ 和 Git，Neo4j 会自动安装。
 
 ```bash
-git clone <本仓库地址> agent-memory-hub
-cd agent-memory-hub
+git clone https://github.com/cxy2881699/alma-memory-system.git
+cd alma-memory-system
 python3.12 install/bootstrap.py ~/.agent-memory
 ~/.agent-memory/.venv/bin/mem setup
 ```

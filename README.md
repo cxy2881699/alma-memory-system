@@ -228,8 +228,8 @@ More detail for contributors: [docs/PROJECT_SUMMARY.md](docs/PROJECT_SUMMARY.md)
 You need Python 3.12+ and Git. Neo4j is installed for you.
 
 ```bash
-git clone <this-repo-url> agent-memory-hub
-cd agent-memory-hub
+git clone https://github.com/cxy2881699/alma-memory-system.git
+cd alma-memory-system
 python3.12 install/bootstrap.py ~/.agent-memory
 ~/.agent-memory/.venv/bin/mem setup
 ```
