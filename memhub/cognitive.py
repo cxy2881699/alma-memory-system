@@ -584,6 +584,7 @@ class Cognition:
             source_agent=event.agent_id,
             model_version=model_version,
             sync_remote=event.privacy_mode != "local_only",
+            embedding_policy=event.embedding_policy,
             is_temporary=bool(proposal.get("is_temporary")),
             # When it was said, not when the background worker got to it: timelines and "上周" depend on it.
             created_at=event.occurred_at,
@@ -707,7 +708,8 @@ class Cognition:
     # ================================================================== explicit memory
     @_locked
     def remember(self, agent_id: str, content: str, space: str, project_id: str = "", session_id: str = "manual",
-                 memory_type: str = "fact", device_id: str = "") -> CognitiveCommit:
+                 memory_type: str = "fact", device_id: str = "", sync_remote: bool = True,
+                 embedding_policy: str = "inherit") -> CognitiveCommit:
         content = redact_text(_norm(content))
         if not content:
             raise CognitiveError("content is empty")
@@ -715,6 +717,7 @@ class Cognition:
             event_id=stable_id("evt", agent_id, session_id, "explicit", content, iso_now()),
             agent_id=agent_id, session_id=session_id, space=space, project_id=project_id, device_id=device_id,
             occurred_at=utcnow(), user_text=content, kind="explicit",
+            privacy_mode="normal" if sync_remote else "local_only", embedding_policy=embedding_policy,
         )
         self.ingest_many([event], author=agent_id, commit=False)
         changes = Changes(self.repository)
@@ -731,11 +734,13 @@ class Cognition:
                 id=memory_id, type=memory_type,
                 content=content, space=space, project_id=project_id, epistemic=Epistemic.explicit, confidence=1.0,
                 evidence=evidence, relations=[Relation(type="derived_from", target_id=event.event_id)], source_agent=agent_id,
+                sync_remote=sync_remote, embedding_policy=embedding_policy,
             )
             if existing is not None:
                 memory.created_at = existing.created_at
             changes.put(memory, "explicit")
-        return self._commit(changes, kind="explicit", actor=agent_id, event_refs=[event.key])[0]
+        return self._commit(changes, kind="explicit", actor=agent_id, event_refs=[event.key],
+                            sync_remote=sync_remote)[0]
 
     # ================================================================== corrections
     @_locked
@@ -966,6 +971,9 @@ class Cognition:
                 + [Evidence(event_id=p.id, role="memory", quote=truncate(f"{p.title}：{p.outcome}", 200)) for p in processes[:3]],
                 keywords=[str(k)[:40] for k in insight.get("keywords") or [] if k][:12] if isinstance(insight.get("keywords"), list) else [],
                 source_agent=actor, sync_remote=all(s.sync_remote for s in [*sources, *processes]),
+                embedding_policy=("remote" if any(getattr(s, "embedding_policy", "inherit") == "remote"
+                                                  for s in [*sources, *processes])
+                                  else "local" if not all(s.sync_remote for s in [*sources, *processes]) else "inherit"),
             )
             if changes.current(memory.id) is None:
                 changes.put(memory, "insight")

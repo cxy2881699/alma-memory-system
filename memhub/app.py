@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import secrets
 import tempfile
@@ -14,12 +15,16 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .admin import ensure_token, token_path, write_token
 from .cognitive import CognitiveError
 from .hub import MemoryHub
 from .model_gateway import ModelGatewayError
 from .repository import RepositoryError, SyncConflict
 
 AGENT_ROUTES = ("/v1/hook/", "/v1/turns", "/v1/remember", "/v1/recall", "/health")
+# Local-only even when X-Admin-Token is presented: a leaked remote token must not be able to
+# rotate itself and lock the real user out.
+LOCAL_ONLY_ROUTES = ("/v1/admin-token/rotate",)
 LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
 
@@ -46,6 +51,13 @@ class CaptureRequest(BaseModel):
     transcript_path: str = ""
     cwd: str = ""
     last_assistant_message: str = ""
+    # Generic, text-only agents (Trae, custom harnesses) have no transcript file. They can send
+    # one or more turns directly; this is the same path as POST /v1/turns.
+    turns: list[dict[str, Any]] = []
+    user_text: str = ""
+    assistant_text: str = ""
+    text_content: str = ""
+    native_turn_id: str = ""
 
 
 class TurnsRequest(BaseModel):
@@ -60,6 +72,7 @@ class RememberRequest(BaseModel):
     scope: str = "project"
     type: str = "fact"
     session_id: str = "manual"
+    share: bool = False
 
 
 class RecallRequest(BaseModel):
@@ -154,12 +167,8 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
     app = FastAPI(title="Alma Memory Hub", version=__version__, lifespan=lifespan)
     app.state.hub = hub
 
-    admin_token = hub.runtime.get_secret("admin_token") or secrets.token_urlsafe(32)
-    hub.runtime.set_secret("admin_token", admin_token)
-    token_path = hub.home / "admin-token"
-    if not token_path.exists():
-        token_path.write_text(admin_token + "\n", encoding="utf-8")
-        token_path.chmod(0o600)
+    admin_token = ensure_token(hub.home, hub.runtime)
+    admin_token_file = token_path(hub.home)
 
     @app.middleware("http")
     async def revalidate_static(request: Request, call_next):
@@ -173,8 +182,10 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
     async def protect_admin(request: Request, call_next):
         # Agent routes carry their own Bearer token. Admin routes need a local client *and* a local
         # Host header, so a web page using DNS rebinding cannot read memories or change the model URL.
-        if request.url.path.startswith(AGENT_ROUTES) or request.headers.get("X-Admin-Token") == admin_token:
-            return await call_next(request)
+        if request.url.path not in LOCAL_ONLY_ROUTES:
+            presented = request.headers.get("X-Admin-Token", "")
+            if request.url.path.startswith(AGENT_ROUTES) or secrets.compare_digest(presented, admin_token):
+                return await call_next(request)
         client = request.client.host if request.client else ""
         host = request.headers.get("host", "")
         host = host[1:host.find("]")] if host.startswith("[") else host.rsplit(":", 1)[0]
@@ -228,6 +239,14 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
     def health():
         return {"status": "ok", "service": "agent-memory-hub", "version": __version__, "device": hub.device_name}
 
+    @app.post("/v1/admin-token/rotate")
+    def rotate_admin_token():
+        nonlocal admin_token
+        admin_token = secrets.token_urlsafe(32)
+        hub.runtime.set_secret("admin_token", admin_token)
+        write_token(hub.home, admin_token)
+        return {"rotated": True, "token": admin_token, "path": str(admin_token_file)}
+
     # ------------------------------------------------------------------ agent endpoints (Bearer token)
     @app.post("/v1/hook/recall")
     def hook_recall(request: RecallHookRequest, agent: str = Depends(agent_id)):
@@ -243,14 +262,27 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
 
     @app.post("/v1/hook/capture")
     def hook_capture(request: CaptureRequest, http_request: Request, agent: str = Depends(agent_id)):
-        client = http_request.client.host if http_request.client else ""
-        if client not in LOCAL_CLIENTS:
-            raise HTTPException(403, "Transcript paths can only be submitted by an on-device agent; use /v1/turns for remote events")
-        path = Path(request.transcript_path).expanduser().resolve()
-        allowed = [(hub.os_home / name).resolve() for name in (".claude", ".codex", ".cursor", ".openclaw")]
-        if not any(path.is_relative_to(root) for root in allowed):
-            raise HTTPException(403, "Transcript path is outside the agent's approved transcript directories")
-        return hub.capture_transcript(agent, request.transcript_path, request.session_id, request.cwd, request.last_assistant_message)
+        if request.transcript_path:
+            client = http_request.client.host if http_request.client else ""
+            if client not in LOCAL_CLIENTS:
+                raise HTTPException(403, "Transcript paths can only be submitted by an on-device agent; use /v1/turns for remote events")
+            path = Path(request.transcript_path).expanduser().resolve()
+            allowed = [(hub.os_home / name).resolve() for name in (".claude", ".codex", ".cursor", ".openclaw")]
+            if not any(path.is_relative_to(root) for root in allowed):
+                raise HTTPException(403, "Transcript path is outside the agent's approved transcript directories")
+            return hub.capture_transcript(agent, request.transcript_path, request.session_id, request.cwd,
+                                          request.last_assistant_message)
+        if request.turns:
+            return hub.capture_turns(agent, request.session_id, request.turns, request.cwd)
+        # Text-only Stop hooks: no file to parse, but the turn is still a first-class event.
+        user_text = request.user_text or ""
+        assistant_text = request.assistant_text or request.last_assistant_message or request.text_content or ""
+        if not user_text and not assistant_text:
+            raise HTTPException(400, "capture requires transcript_path or turn text")
+        turn_id = request.native_turn_id or hashlib.sha256(
+            f"{request.session_id}\x1f{user_text}\x1f{assistant_text}".encode("utf-8")).hexdigest()[:16]
+        turn = {"native_turn_id": turn_id, "user_text": user_text, "assistant_text": assistant_text}
+        return hub.capture_turns(agent, request.session_id, [turn], request.cwd)
 
     @app.post("/v1/turns")
     def turns(request: TurnsRequest, agent: str = Depends(agent_id)):
@@ -258,7 +290,8 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
 
     @app.post("/v1/remember")
     def remember(request: RememberRequest, agent: str = Depends(agent_id)):
-        return hub.remember(agent, request.content, request.cwd, request.scope, request.session_id, request.type)
+        return hub.remember(agent, request.content, request.cwd, request.scope, request.session_id,
+                            request.type, share=request.share)
 
     @app.post("/v1/recall")
     def recall(request: RecallRequest, agent: str = Depends(agent_id)):

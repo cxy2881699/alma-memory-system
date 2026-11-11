@@ -15,6 +15,7 @@ import time
 from array import array
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -102,6 +103,19 @@ class Embedder:
 
     def configured(self) -> bool:
         return self.gateway.configured("embedding")
+
+    def is_local(self) -> bool:
+        """True when the embedding endpoint is on this machine (Ollama, local server)."""
+        if not self.configured():
+            return False
+        try:
+            provider = self.gateway._route("embedding").provider
+        except Exception:
+            return False
+        if provider.api_type != "openai":
+            return False
+        host = urlsplit(provider.base_url).hostname
+        return host in {"127.0.0.1", "localhost", "::1"}
 
     def model_id(self) -> str:
         return self.gateway.active_model_version("embedding")

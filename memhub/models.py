@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+EmbeddingPolicy = Literal["inherit", "local", "remote", "skip"]
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -86,6 +88,9 @@ class SourceEvent(BaseModel):
     cwd: str = ""
     # local_only: kept on this device, never pushed or sent to a remote model.
     privacy_mode: Literal["normal", "local_only", "incognito"] = "normal"
+    # inherit: follow the configured embedding provider. local/remote/skip override it for this
+    # turn so a private folder can keep semantic recall without sending text to a remote service.
+    embedding_policy: EmbeddingPolicy = "inherit"
     occurred_at: datetime
     received_at: datetime = Field(default_factory=utcnow)
     user_text: str = ""
@@ -153,6 +158,7 @@ class Memory(BaseModel):
     policy_version: str = "extract-v2"
     model_version: str = ""
     sync_remote: bool = True
+    embedding_policy: EmbeddingPolicy = "inherit"
 
     def searchable_text(self) -> str:
         return " ".join([self.content, self.conditions, " ".join(self.keywords)])

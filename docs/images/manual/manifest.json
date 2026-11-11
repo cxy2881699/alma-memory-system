@@ -1,0 +1,147 @@
+{
+  "screenshots": [
+    {
+      "id": "01-overview",
+      "file": "screenshots/01-overview.jpg",
+      "width": 1800,
+      "height": 1250,
+      "sha256": "02cd213fc81108558adeefe56249340d0e11c79bcac9a1bb1d47be84d729aa4e",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "Alma 控制台概览页，展示记忆总数、Agent、项目、任务和存储状态",
+      "alt_en": "Alma console overview with memory, agent, project, task and storage status",
+      "callouts": 4
+    },
+    {
+      "id": "02-memories-list",
+      "file": "screenshots/02-memories-list.jpg",
+      "width": 1800,
+      "height": 1250,
+      "sha256": "150bef0060a261e64dd2a1618fd9c1c9e8e7a6afe33b0e03f79e1bcb9a9fbf12",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "记忆搜索结果，展示状态、空间、版本和查看依据按钮",
+      "alt_en": "Memory search results with status, space, revision and evidence controls",
+      "callouts": 4
+    },
+    {
+      "id": "03-memory-detail",
+      "file": "screenshots/03-memory-detail.jpg",
+      "width": 1800,
+      "height": 2766,
+      "sha256": "ad5b9dddbfe9b8e9a5f3910bc24b7ad437ea52f98937d1c99b50494d0021346b",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "记忆详情，展示支持依据、原始对话、历史版本和弃用操作",
+      "alt_en": "Memory detail with evidence, source conversation, revisions and deprecation controls",
+      "callouts": 4
+    },
+    {
+      "id": "04-activity-conversations",
+      "file": "screenshots/04-activity-conversations.jpg",
+      "width": 1800,
+      "height": 1250,
+      "sha256": "571649b185afeecd8ce9822d77b03b84716d66d78ce629b6e6971254ef6563ab",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "活动页的对话视图，展示各 Agent 最近上传与最近召回时间",
+      "alt_en": "Conversation activity with each agent's last capture and recall time",
+      "callouts": 4
+    },
+    {
+      "id": "05-activity-extractions",
+      "file": "screenshots/05-activity-extractions.jpg",
+      "width": 1800,
+      "height": 1250,
+      "sha256": "9232f265aa00a5561ae79ccee2c985fd8a82eab536da77e9405517cd9940d75f",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "活动页的提取视图，展示认知提交涉及的动作和记忆",
+      "alt_en": "Extraction activity showing cognitive commits and their memory changes",
+      "callouts": 3
+    },
+    {
+      "id": "06-activity-recalls",
+      "file": "screenshots/06-activity-recalls.jpg",
+      "width": 1800,
+      "height": 1250,
+      "sha256": "35510b5b4d159614c9c5540de17c9b8b39fbe933ad1628e6c8f114b74d3df259",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "活动页的召回视图，展示每轮注入的问题与命中的记忆",
+      "alt_en": "Recall activity showing each query and the memories injected into the turn",
+      "callouts": 3
+    },
+    {
+      "id": "07-graph-layered",
+      "file": "screenshots/07-graph-layered.jpg",
+      "width": 1800,
+      "height": 1500,
+      "sha256": "8929a369fe3d8d4bf1ee3b398d1973fbd986919576ed4258b99db28f80cbd74e",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "记忆图谱分层视图，展示 Agent、对话、经历、记忆和实体的层级关系",
+      "alt_en": "Layered memory graph showing agents, conversations, episodes, memories and entities",
+      "callouts": 2
+    },
+    {
+      "id": "08-graph-entities",
+      "file": "screenshots/08-graph-entities.jpg",
+      "width": 1800,
+      "height": 1500,
+      "sha256": "8a3e878d54721ba72b7c7e1110a75598e2573440a00c2901cf43358116570230",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "记忆图谱实体关系视图，展示人物、项目、工具和关系标签",
+      "alt_en": "Entity-relation graph showing people, projects, tools and relationship labels",
+      "callouts": 2
+    },
+    {
+      "id": "09-jobs-sync",
+      "file": "screenshots/09-jobs-sync.jpg",
+      "width": 1800,
+      "height": 2679,
+      "sha256": "392170de3d7d000b35a2b01911ae22223571730f0336c813c30681566292106f",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "任务与同步页，展示后台任务、同步状态和重建索引操作",
+      "alt_en": "Jobs and sync page with background jobs, sync state and index rebuild controls",
+      "callouts": 5
+    },
+    {
+      "id": "10-access",
+      "file": "screenshots/10-access.jpg",
+      "width": 1800,
+      "height": 1250,
+      "sha256": "109b0809c22c1d90d2fa5ff16967b816c31241decded18cc292da27ff4091861",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "接入页，展示自研 Agent 注册表单和已接入 Agent 列表",
+      "alt_en": "Access page with the custom-agent registration form and connected agents",
+      "callouts": 4
+    },
+    {
+      "id": "11-settings-models",
+      "file": "screenshots/11-settings-models.jpg",
+      "width": 1800,
+      "height": 1500,
+      "sha256": "9f926948ba30d170e4b0f8fd039791765a210bac1f7fb1ef24a3f2aa1c38be45",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "设置页的模型与向量配置，密钥输入框保持为空",
+      "alt_en": "Model and embedding settings with empty credential fields",
+      "callouts": 5
+    },
+    {
+      "id": "12-settings-connections",
+      "file": "screenshots/12-settings-connections.jpg",
+      "width": 1800,
+      "height": 1500,
+      "sha256": "b7d0ba5bb85f0b0e202a113023ecff78348262134b2ff0ad0471e6a5eedb5c4f",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "设置页的 GitHub 仓库与 Neo4j 连接区域",
+      "alt_en": "GitHub repository and Neo4j connection settings",
+      "callouts": 4
+    },
+    {
+      "id": "13-maintenance-doctor",
+      "file": "screenshots/13-maintenance-doctor.jpg",
+      "width": 1800,
+      "height": 1525,
+      "sha256": "ba2749724bd24b0f79476b412be9fa2a204d6468d4df513d964baa4d6b7d5186",
+      "source": "Synthetic demo console (fictional data)",
+      "alt_zh": "维护页，展示备份规则和 Doctor 本地诊断结果",
+      "alt_en": "Maintenance page with backup rules and Doctor diagnostics",
+      "callouts": 4
+    }
+  ]
+}

@@ -83,3 +83,56 @@ def test_model_presets_and_isolated_selftest(tmp_path):
         selftest = api.post("/v1/selftest").json()
         assert selftest["status"] == "ok", selftest
         assert api.get("/v1/status").json()["repository_head"] == before
+
+
+def test_admin_token_rotation_updates_file_and_secret_store(tmp_path):
+    from memhub.runtime import RuntimeStore
+
+    with client(tmp_path) as api:
+        home = tmp_path / "api-home"
+        old = (home / "admin-token").read_text(encoding="utf-8").strip()
+        response = api.post("/v1/admin-token/rotate")
+        assert response.status_code == 200, response.text
+        new = response.json()["token"]
+        assert new and new != old
+        assert (home / "admin-token").read_text(encoding="utf-8").strip() == new
+        store = RuntimeStore(home / "runtime.db")
+        try:
+            assert store.get_secret("admin_token") == new
+        finally:
+            store.close()
+
+
+def test_text_only_capture_without_transcript_path(tmp_path):
+    with client(tmp_path) as api:
+        _, generic = register(api, "trae", "generic")
+        response = api.post("/v1/hook/capture", headers=generic, json={
+            "session_id": "trae-session",
+            "cwd": str(tmp_path),
+            "text_content": "这是 Trae Stop hook 提交的一段回复",
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["items"][0]["status"] == "accepted"
+        conversations = api.get("/v1/activity/conversations").json()
+        assert any("Trae Stop hook" in (item.get("assistant_text") or "")
+                   for item in conversations["items"])
+
+
+def test_transcript_path_outside_allowlist_is_rejected(tmp_path):
+    with client(tmp_path) as api:
+        _, generic = register(api, "trae", "generic")
+        response = api.post("/v1/hook/capture", headers=generic, json={
+            "session_id": "s", "transcript_path": "/etc/passwd",
+        })
+        assert response.status_code == 403
+
+
+def test_admin_token_rotation_is_local_only_even_with_the_valid_token(tmp_path):
+    home = tmp_path / "api-home"
+    app = create_app(home, worker=False)
+    old = (home / "admin-token").read_text(encoding="utf-8").strip()
+    # A leaked token must not let a remote client rotate it and lock the real user out.
+    with TestClient(app, client=("203.0.113.9", 50000)) as remote:
+        response = remote.post("/v1/admin-token/rotate", headers={"X-Admin-Token": old})
+        assert response.status_code == 403
+    assert (home / "admin-token").read_text(encoding="utf-8").strip() == old

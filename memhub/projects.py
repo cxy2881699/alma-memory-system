@@ -9,6 +9,7 @@ import json
 import subprocess
 import threading
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from .models import ProjectProfile, stable_id
@@ -140,31 +141,48 @@ class ProjectRegistry:
         self._cache.clear()
         return project
 
-    def privacy(self, cwd: str) -> str:
-        """`.agent-memory.json` may set "privacy": "off" (never capture) or "local" (never leaves this device)."""
+    def _marker(self, cwd: str) -> tuple[str, dict[str, Any]]:
+        """Return the effective privacy mode and the marker document for this folder."""
         if not cwd:
-            return "normal"
+            return "normal", {}
         try:
             folder = Path(cwd).expanduser().resolve()
         except OSError:
-            return "incognito"
+            return "incognito", {}
         for parent in [folder, *folder.parents]:
             marker = parent / MARKER
             if marker.is_file():
                 try:
                     data = json.loads(marker.read_text(encoding="utf-8"))
                     if not isinstance(data, dict):
-                        return "incognito"
+                        return "incognito", {}
                     value = str(data.get("privacy", "")).strip().lower()
                 except (OSError, ValueError, AttributeError):
-                    return "incognito"
+                    return "incognito", {}
                 if value in {"", "normal"}:
-                    return "normal"
+                    return "normal", data
                 # Unknown settings fail closed just like malformed or unreadable markers.
-                return {"off": "incognito", "local": "local_only"}.get(value, "incognito")
+                return {"off": "incognito", "local": "local_only"}.get(value, "incognito"), data
             if parent == self.os_home or parent == Path(parent.anchor):
                 break
-        return "normal"
+        return "normal", {}
+
+    def privacy(self, cwd: str) -> str:
+        """`.agent-memory.json` may set "privacy": "off" (never capture) or "local" (never leaves this device)."""
+        return self._marker(cwd)[0]
+
+    def embedding_policy(self, cwd: str) -> str:
+        """How the query and memories in this folder may be embedded.
+
+        A private folder defaults to local-only embedding: if the configured provider is remote,
+        vector recall is skipped instead of sending the text out. `"embedding": "remote"` is an
+        explicit per-folder opt-in; `"skip"` disables the vector route entirely.
+        """
+        mode, data = self._marker(cwd)
+        value = str(data.get("embedding", "")).strip().lower()
+        if value in {"inherit", "local", "remote", "skip"}:
+            return value
+        return "local" if mode in {"incognito", "local_only"} else "inherit"
 
     def _longest_alias(self, cwd: str) -> tuple[ProjectProfile, str] | None:
         folder = str(Path(cwd).expanduser().resolve())

@@ -190,3 +190,42 @@ def test_deep_evidence_rechecks_project_visibility_and_deprecation(hub, two_agen
     assert "shared evidence summary" in deprecated["context"]
     assert secret not in deprecated["context"]
     assert "原始对话" not in deprecated["context"]
+
+
+def test_admin_token_cli_rotates_when_hub_is_not_running(tmp_path, monkeypatch, capsys):
+    import memhub.cli as cli
+
+    monkeypatch.setattr(cli, "health", lambda port: None)
+    home = tmp_path / "hub-home"
+    assert cli.main(["--home", str(home), "--json", "admin-token", "rotate"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "rotated" and payload["applied"] == "next_start"
+    assert (home / "admin-token").read_text(encoding="utf-8").strip() == payload["token"]
+
+
+def test_hook_capture_falls_back_to_text_when_transcript_is_absent(tmp_path, monkeypatch):
+    import memhub.hook as hook
+
+    home = tmp_path / "hub-home"
+    (home / "agents").mkdir(parents=True)
+    (home / "agents" / "trae.json").write_text(json.dumps({
+        "agent_id": "trae@device", "agent_name": "trae", "kind": "generic",
+        "token": "mem_test", "hub_url": "http://127.0.0.1:8787",
+    }), encoding="utf-8")
+    sent = {}
+
+    def fake_post(url, token, body, timeout):
+        sent.update(body)
+        return {"items": [{"status": "accepted"}]}
+
+    monkeypatch.setattr(hook, "_post", fake_post)
+    result = hook.run("capture", "trae", home, json.dumps({
+        "session_id": "s1", "cwd": str(tmp_path), "text_content": "only text",
+        "last_assistant_message": "assistant reply",
+    }))
+
+    assert sent["transcript_path"] == ""
+    assert sent["user_text"] == ""
+    assert sent["assistant_text"] == "assistant reply"
+    assert sent["text_content"] == "only text"
+    assert result is None

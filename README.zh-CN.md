@@ -286,8 +286,12 @@ mem service install|uninstall     # 开启或关闭开机自启
 
 | 取值 | 效果 |
 |---|---|
-| `"off"` | 不捕获这个文件夹里的对话，召回照常 |
-| `"local"` | 对话只留在本机：不推送、不发给远程模型，只有 Ollama 这类本机模型会处理 |
+| `"off"` | 不捕获这个文件夹里的对话，召回照常；该目录默认只用本机 embedding |
+| `"local"` | 对话只留在本机：不推送、不发给远程模型；只有本机模型会处理捕获，语义召回也只使用本机 embedding |
+
+`local`/`off` 目录默认 `"embedding": "local"`：没有配置本机 embedding 时，召回会跳过向量路，仍使用全文、实体、时间和经历匹配，不会把提问或记忆正文发给远程向量服务。需要完整语义召回又接受风险时，可以在标记里显式写 `"embedding": "remote"`；写 `"skip"` 则完全关闭该目录的向量召回。
+
+显式 `mem remember` 不受捕获开关限制：在 `local`/`off` 目录里仍然会写入，但默认写进本机 `private_memories/`，不推送；加 `--share` 才写入可同步的记忆仓库。私有记忆在本机照常可搜，只是不会跨设备同步。
 
 ## 记忆仓库里有什么
 
@@ -328,21 +332,21 @@ mem model test embedding
 mem connect generic --name my-agent
 ```
 
-每轮开始前调用 `POST /v1/hook/recall`，结束后调用 `POST /v1/turns`。详见 [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md)。
+每轮开始前调用 `POST /v1/hook/recall`，结束后调用 `POST /v1/turns`。详见 [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md)。如果 Agent 没有 transcript 文件可解析，直接把这一轮文本用 `text_content` 提交到 `POST /v1/hook/capture`，不需要写 parser。
 
 ## 安全
 
-- 管理接口和控制台只监听 `127.0.0.1` 并校验 `Host` 头，网页无法通过 DNS 重绑定访问。远程管理需要 `~/.agent-memory/admin-token` 中的令牌。
+- 管理接口和控制台只监听 `127.0.0.1` 并校验 `Host` 头，网页无法通过 DNS 重绑定访问。远程管理需要 `~/.agent-memory/admin-token` 中的令牌；令牌泄露后运行 `mem admin-token rotate`，旧令牌立即失效。
 - Neo4j 只监听 `127.0.0.1`，密码随机生成，保存在 Hub 的本机密钥存储中。
 - 模型 Key 和 Agent 令牌只留在本机，不会进入记忆仓库。
-- 常见密钥格式（API Key、Bearer Token、私钥）在写入任何地方、发给模型之前都会被脱敏。
+- 常见密钥格式（API Key、Bearer Token、私钥）会在进入记忆仓库、模型请求和召回日志前被脱敏。脱敏是模式匹配，不能保证识别所有敏感内容。
 - Hub 服务和 `mem` 命令共用跨进程写锁。
 - 借用 Agent 命令行作为模型时，该进程带 `MEMHUB_DISABLE=1` 运行，它自己的钩子不会捕获抽取提示词。
 - 普通 Git 历史无法保证从已被 clone 或 fork 的副本中删除内容。
 
 ## 状态与路线图
 
-个人开源 Alpha（0.3），已在 macOS 上用 Claude Code 和 Codex 完成端到端验证。
+个人源码公开 Alpha（0.3），已在 macOS 上用 Claude Code 和 Codex 完成端到端验证。
 
 接下来：更细的实体消歧（激活度与共现）、图片记忆、从纠正中自动沉淀经验、大规模数据下图谱的分批加载。
 
@@ -350,4 +354,6 @@ Neo4j Community 采用 GPLv3 许可证，本项目不捆绑它，由安装器在
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)
+[知识共享 署名-非商业性使用 4.0 国际（CC BY-NC 4.0）](LICENSE)
+
+允许在署名的前提下为非商业目的使用、修改和分发；不允许商用。随项目分发的第三方组件沿用其原有许可证，见 `memhub/static/vendor/THREE_LICENSE`。

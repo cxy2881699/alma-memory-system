@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import service
+from .admin import rotate_local, token_path
 from .defaults import DEFAULTS, HUB_PORT
 from .hub import MemoryHub, slug
 from .integrations import DEFAULT_NAMES, DISPLAY, SUPPORTED, configure, detect
@@ -299,7 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     projects.add_argument("folder", nargs="?", default="")
     sub.add_parser("status")
     sub.add_parser("ui")
-    sub.add_parser("doctor")
+    doctor = sub.add_parser("doctor")
+    doctor.add_argument("--cwd", default=os.getcwd(), help="同时检查这个目录的隐私与向量策略（默认当前目录）")
     sub.add_parser("selftest")
     init = sub.add_parser("init")
     init.add_argument("--remote", default="")
@@ -315,11 +317,13 @@ def main(argv: list[str] | None = None) -> int:
     remember = sub.add_parser("remember")
     remember.add_argument("content")
     remember.add_argument("--scope", choices=["project", "user"], default="user")
-    remember.add_argument("--cwd", default="")
+    remember.add_argument("--cwd", default=os.getcwd(), help="目录，用于识别项目和隐私标记；默认当前目录")
     remember.add_argument("--type", default="fact")
+    remember.add_argument("--share", action="store_true",
+                          help="在 local/off 目录里也写入可同步的记忆仓库（默认只写本机私有区）")
     recall = sub.add_parser("recall")
     recall.add_argument("query")
-    recall.add_argument("--cwd", default="")
+    recall.add_argument("--cwd", default=os.getcwd(), help="目录，用于识别项目和隐私标记；默认当前目录")
     show = sub.add_parser("show")
     show.add_argument("memory_id")
     correct = sub.add_parser("correct")
@@ -344,6 +348,8 @@ def main(argv: list[str] | None = None) -> int:
     db.add_argument("--user", default="neo4j")
     db.add_argument("--password", default="")
     db.add_argument("--database", default="neo4j")
+    admin_token = sub.add_parser("admin-token", help="远程管理令牌：rotate 生成新令牌并让旧令牌立即失效")
+    admin_token.add_argument("action", choices=["rotate"])
     backup = sub.add_parser("backup")
     backup.add_argument("destination")
     restore = sub.add_parser("restore")
@@ -442,6 +448,32 @@ def main(argv: list[str] | None = None) -> int:
             emit(result, args.json)
             return 0
 
+        if args.command == "admin-token":
+            port = configured_port(home)
+            running = health(port)
+            if running and running.get("service") == "agent-memory-hub":
+                try:
+                    result = call_api("/v1/admin-token/rotate", "POST", {}, port=port, timeout=10)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Hub 正在运行，但轮换接口不可用（{exc}）。请先重启 Hub 再重试，避免旧令牌继续有效。"
+                    ) from exc
+                token, applied = result["token"], "running"
+            else:
+                token, _ = rotate_local(home)
+                applied = "next_start"
+            payload = {"status": "rotated", "token": token, "path": str(token_path(home)), "applied": applied}
+            if args.json:
+                emit(payload, True)
+            else:
+                print(f"新的 admin token（只显示这一次）：{token}")
+                print(f"已写入：{payload['path']}")
+                if applied == "running":
+                    print("旧 token 已立即失效。")
+                else:
+                    print("Hub 当前未运行；下次启动时生效。")
+            return 0
+
         hub = MemoryHub(home)
         hub.initialize()
         try:
@@ -464,7 +496,7 @@ def run_command(hub: MemoryHub, args) -> int:
     elif command == "status":
         emit(hub.status(), args.json)
     elif command == "doctor":
-        result = hub.diagnostics()
+        result = hub.diagnostics(getattr(args, "cwd", ""))
         if not health(configured_port(hub.home)):
             result["checks"].append({"name": "hub", "status": "warning", "message": "Memory Hub 没有运行，Agent 的对话会先暂存在本地。",
                                      "action": "运行 mem start；想开机自启请运行 mem service install。", "details": {}})
@@ -506,7 +538,11 @@ def run_command(hub: MemoryHub, args) -> int:
                 hub.disable_agent(agent.agent_id)
         emit(service.uninstall() if service.installed() else stop_service(hub.home), args.json)
     elif command == "remember":
-        emit(hub.remember(hub.local_agent(), args.content, args.cwd, args.scope, memory_type=args.type), args.json)
+        result = hub.remember(hub.local_agent(), args.content, args.cwd, args.scope,
+                              memory_type=args.type, share=args.share)
+        if not args.json and not result.get("shared"):
+            print(f"已写入本机私有区（{result.get('privacy')}）；如需同步到记忆仓库，请加 --share。", file=sys.stderr)
+        emit(result, args.json)
     elif command == "recall":
         result = hub.recall(hub.local_agent(), args.query, args.cwd)
         emit(result if args.json else (result["context"] or "没有找到相关记忆。"), args.json)

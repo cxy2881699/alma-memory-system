@@ -286,8 +286,12 @@ Add a `privacy` field to `.agent-memory.json` in any folder (a marker in your ho
 
 | Value | Effect |
 |---|---|
-| `"off"` | Conversations in this folder are not captured at all. Recall still works. |
-| `"local"` | Conversations stay on this device: never pushed, never sent to a remote model; only a local model such as Ollama processes them. |
+| `"off"` | Conversations in this folder are not captured at all. Recall still works, using local embeddings by default. |
+| `"local"` | Conversations stay on this device: never pushed, never sent to a remote model. Capture and semantic recall use a local model/embedding only. |
+
+Private folders default to `"embedding": "local"`. Without a local embedding provider, vector recall is skipped and recall falls back to full-text, entities, time and episodes; neither the question nor private memory text is sent to a remote embedding service. If you accept that risk and want full semantic recall, set `"embedding": "remote"` explicitly; `"skip"` disables the vector route entirely.
+
+Explicit `mem remember` is never refused: in a `local`/`off` folder it writes to the local `private_memories/` area by default and is not pushed. Add `--share` to write it to the synced memory repository. Private memories remain searchable on this device; they just do not sync to other devices.
 
 ## What lives in the repository
 
@@ -328,21 +332,21 @@ mem model test embedding
 mem connect generic --name my-agent
 ```
 
-Call `POST /v1/hook/recall` before each turn and `POST /v1/turns` after it. See [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md).
+Call `POST /v1/hook/recall` before each turn and `POST /v1/turns` after it. See [docs/HOOK_PROTOCOL.md](docs/HOOK_PROTOCOL.md). If your agent has no transcript file to parse, submit the turn text directly to `POST /v1/hook/capture` with `text_content`; no parser is needed.
 
 ## Security
 
-- The admin API and console listen on `127.0.0.1` only and check the `Host` header, so a web page cannot reach them through DNS rebinding. Remote administration requires the token in `~/.agent-memory/admin-token`.
+- The admin API and console listen on `127.0.0.1` only and check the `Host` header, so a web page cannot reach them through DNS rebinding. Remote administration requires the token in `~/.agent-memory/admin-token`; if it leaks, run `mem admin-token rotate` and the old token stops working immediately.
 - Neo4j listens on `127.0.0.1` only, with a random password kept in the hub's local secret store.
 - Model keys and agent tokens stay on this machine and never enter the memory repository.
-- Common secret formats (API keys, bearer tokens, private keys) are redacted before a turn is written anywhere or sent to a model.
+- Common secret formats (API keys, bearer tokens, private keys) are redacted before entering the memory repository, model requests and recall logs. Redaction is pattern-based and cannot catch every secret.
 - The hub service and `mem` commands share a cross-process write lock.
 - When the hub borrows an agent CLI as its model, that process runs with `MEMHUB_DISABLE=1`, so its own hooks do not capture the extraction prompt.
 - Plain Git history cannot guarantee deletion from copies that were already cloned or forked.
 
 ## Status and roadmap
 
-Personal open-source alpha (0.3). Tested end to end with Claude Code and Codex on macOS.
+Personal source-available alpha (0.3). Tested end to end with Claude Code and Codex on macOS.
 
 Next: finer entity disambiguation (activation and co-occurrence), image memories, lessons learned automatically from corrections, and paged loading of very large graphs.
 
@@ -350,4 +354,6 @@ Neo4j Community is GPLv3 and is not bundled; the installer downloads it on your 
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0)](LICENSE)
+
+You may use, modify and share this project for non-commercial purposes with attribution. Commercial use is not permitted. Vendored third-party components keep their own licenses; see `memhub/static/vendor/THREE_LICENSE`.

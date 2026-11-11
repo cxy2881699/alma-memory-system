@@ -137,8 +137,18 @@ def run(event: str, agent: str, home: Path, raw: str) -> object:
     hub, token = config.get("hub_url", "http://127.0.0.1:8787"), config["token"]
     session, cwd = session_of(kind, data), cwd_of(data)
     if event == "capture":
-        body = {"session_id": session, "transcript_path": data.get("transcript_path") or "", "cwd": cwd,
+        transcript_path = data.get("transcript_path") or ""
+        body = {"session_id": session, "transcript_path": transcript_path, "cwd": cwd,
                 "last_assistant_message": data.get("last_assistant_message") or ""}
+        if not transcript_path:
+            # Text-only Stop hooks (Trae, custom agents) have no transcript file. Send the turn
+            # directly; the Hub accepts it through the same path as POST /v1/turns.
+            body.update({
+                "user_text": data.get("user_text") or data.get("prompt") or "",
+                "assistant_text": data.get("assistant_text") or data.get("last_assistant_message") or "",
+                "text_content": data.get("text_content") or "",
+                "native_turn_id": data.get("native_turn_id") or data.get("turn_id") or "",
+            })
         try:
             _post(hub + "/v1/hook/capture", token, body, 5.0)
         except urllib.error.HTTPError as exc:

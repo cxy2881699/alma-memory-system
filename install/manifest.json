@@ -2,7 +2,7 @@
   "format": "agent-memory-install-manifest",
   "version": 1,
   "application": "agent-memory-hub",
-  "application_version": "0.2.0",
+  "application_version": "0.3.0",
   "requirements": {
     "python": ">=3.12",
     "git": "available on PATH"

@@ -80,7 +80,7 @@ UNWIND $rows AS row
 MERGE (m:Memory {id: row.id})
 SET m.embedding = CASE WHEN m.text_hash = row.text_hash THEN m.embedding ELSE null END
 SET m.space = row.space, m.status = row.status, m.layer = row.layer, m.created_at = row.created_at, m.updated_at = row.updated_at,
-    m.terms = row.terms, m.text_hash = row.text_hash, m.json = row.json
+    m.terms = row.terms, m.text_hash = row.text_hash, m.json = row.json, m.embedding_policy = row.embedding_policy
 WITH m, row
 CALL (m) { MATCH (m)-[r:REL|ABOUT|SUPPORTED_BY]->() DELETE r }
 CALL (m, row) { UNWIND row.memories AS t MERGE (x:Memory {id: t.id}) MERGE (m)-[:REL {type: t.type}]->(x) }
@@ -111,10 +111,15 @@ def _memory_row(memory: Memory) -> dict[str, Any]:
     text = memory.searchable_text()
     targets = {(r.target_id, r.type) for r in memory.relations if r.target_id.startswith("mem_")}
     targets |= {(source, "derived_from") for source in memory.derived_from}
+    # Private memories behave as "local" unless the folder explicitly opted into remote embedding:
+    # index the effective policy so backfill can skip them without loading every memory body.
+    policy = memory.embedding_policy
+    if policy == "inherit" and not memory.sync_remote:
+        policy = "local"
     return {
         "id": memory.id, "space": memory.space, "status": memory.status.value, "layer": memory.layer,
         "created_at": memory.created_at.isoformat(), "updated_at": memory.updated_at.isoformat(),
-        "terms": " ".join(terms(text)), "text_hash": content_hash(text),
+        "terms": " ".join(terms(text)), "text_hash": content_hash(text), "embedding_policy": policy,
         "json": _json(memory.model_dump(mode="json")),
         "memories": [{"id": t, "type": kind} for t, kind in sorted(targets)],
         "events": sorted({f"{e.event_id}@{e.revision}" for e in memory.evidence if e.role != "memory"}),
@@ -284,9 +289,16 @@ class GraphIndex:
         self._run("UNWIND $rows AS row MATCH (m:Memory {id: row.id}) SET m.embedding = row.vector",
                   rows=[{"id": k, "vector": [float(x) for x in v]} for k, v in vectors.items()])
 
-    def memories_missing_vector(self, statuses: list[str], limit: int) -> list[Memory]:
-        rows = self._run("MATCH (m:Memory) WHERE m.status IN $statuses AND m.embedding IS NULL "
-                         "RETURN m.json AS json LIMIT $limit", statuses=statuses, limit=limit)
+    def memories_missing_vector(self, statuses: list[str], limit: int, policies: list[str] | None = None) -> list[Memory]:
+        clause = ""
+        params: dict[str, Any] = {"statuses": statuses, "limit": limit}
+        if policies is not None:
+            # Nodes indexed before the policy property existed are treated as "inherit"; the caller
+            # still re-checks the memory body before calling a remote provider.
+            clause = "AND coalesce(m.embedding_policy, 'inherit') IN $policies "
+            params["policies"] = policies
+        rows = self._run("MATCH (m:Memory) WHERE m.status IN $statuses AND m.embedding IS NULL " + clause
+                         + "RETURN m.json AS json LIMIT $limit", **params)
         return [Memory.model_validate_json(r["json"]) for r in rows]
 
     def vector_count(self) -> int:

@@ -351,6 +351,11 @@ class RuntimeStore:
             self.db.commit()
 
     def log_delivery(self, agent_id: str, session_id: str, query: str, memory_ids: list[str], strategy: str) -> None:
+        # Recall questions can contain a pasted key or token. Keep the console useful without
+        # storing the secret: redact before the query reaches the runtime database.
+        from .model_gateway import redact_text
+
+        query = redact_text(query)
         with self._lock:
             self.db.execute(
                 "INSERT INTO deliveries(agent_id,session_id,query,memory_ids,strategy_version,created_at) VALUES(?,?,?,?,?,?)",
@@ -359,10 +364,9 @@ class RuntimeStore:
             self.db.commit()
 
     def audit(self, kind: str, payload: dict[str, Any]) -> None:
-        safe = json.loads(json.dumps(payload, ensure_ascii=False, default=str))
-        for key in list(safe):
-            if "key" in key.lower() or "token" in key.lower() or "secret" in key.lower():
-                safe[key] = "[redacted]"
+        from .model_gateway import redact_data
+
+        safe = redact_data(json.loads(json.dumps(payload, ensure_ascii=False, default=str)))
         with self._lock:
             self.db.execute("INSERT INTO events_log(kind,payload,created_at) VALUES(?,?,?)", (kind, json.dumps(safe, ensure_ascii=False), iso_now()))
             self.db.commit()

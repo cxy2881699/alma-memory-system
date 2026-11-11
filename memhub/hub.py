@@ -81,10 +81,32 @@ class MemoryHub:
         es = self.runtime.settings()["embedding"]
         return VectorQuery(vector, self.embedder.memory_lookup(), float(es["min_similarity"]), float(es["full_similarity"]))
 
-    def _vector_for_text(self, text: str) -> VectorQuery | None:
-        """Embed text (network, may be slow). None when vectors are off or the call fails."""
-        if not self.embedder.configured():
+    def _embedding_mode(self, policy: str) -> str:
+        """network = call the configured provider; cache = local cache only; off = no vector route."""
+        if not self.embedder.configured() or policy == "skip":
+            return "off"
+        if policy == "remote":
+            return "network"
+        if policy == "local":
+            return "network" if self.embedder.is_local() else "cache"
+        return "network"
+
+    def _cached_query(self, text: str) -> VectorQuery | None:
+        """A previously cached vector, without any network call or new text to embed."""
+        try:
+            cached = self.embedder.cached(text[:4000])
+        except Exception:
             return None
+        return self._vector_query(cached) if cached is not None else None
+
+    def _vector_for_text(self, text: str, policy: str = "inherit") -> VectorQuery | None:
+        """Embed text when the folder's policy allows it. None means recall stays lexical/entity-only."""
+        mode = self._embedding_mode(policy)
+        if mode == "off":
+            return None
+        if mode == "cache":
+            # A cached query vector is already on this machine; using it sends nothing.
+            return self._cached_query(text)
         try:
             return self._vector_query(self.embedder.embed(text[:4000]))
         except Exception as exc:
@@ -108,11 +130,17 @@ class MemoryHub:
         statuses = [s.value for s in RECALLABLE]
         lookup = self.embedder.memory_lookup()
         calls = 0
+        def allowed(memory: Memory) -> bool:
+            policy = memory.embedding_policy
+            if policy == "inherit" and not memory.sync_remote:
+                policy = "local"
+            return self._embedding_mode(policy) == "network"
+
         if not self.index.graph:
             for memory in self.index.recallable_memories(None, statuses):
                 if calls >= limit:
                     break
-                if lookup(memory) is None:
+                if lookup(memory) is None and allowed(memory):
                     try:
                         self.embedder.embed_memory(memory)
                         calls += 1
@@ -121,8 +149,13 @@ class MemoryHub:
                         break
             return calls
         model, dims = self.embedder.model_id(), self.embedder.dimensions
+        # A memory waiting for a local-only vector must not block the rest of the queue: ask the
+        # index only for policies this embedder may serve, then re-check each memory body.
+        policies = ["inherit", "remote"] + (["local"] if self.embedder.is_local() else [])
         while calls < limit:
-            missing = self.index.memories_missing_vector(statuses, 200)
+            missing = [m for m in self.index.memories_missing_vector(statuses, 200, policies=policies) if allowed(m)]
+            if not missing:
+                break
             vectors: dict[str, Any] = {}
             for memory in missing:
                 stored = lookup(memory)
@@ -137,7 +170,7 @@ class MemoryHub:
                     vectors[memory.id] = stored
             if vectors:
                 self.index.set_memory_vectors(vectors, model, dims)
-            if len(vectors) < len(missing) or not missing:
+            if len(vectors) < len(missing) or calls >= limit:
                 break
         return calls
 
@@ -289,8 +322,12 @@ class MemoryHub:
         key = f"{agent_id}|{session_id}"
         deep = is_deep(prompt, settings)
         seen = set() if deep else self.runtime.delivered_recently(key, rs["dedup_hours"] * 3600)
+        policy = self.projects.embedding_policy(cwd)
+        embed_mode = self._embedding_mode(policy)
         vector, pending = None, None
-        if self.embedder.configured():
+        if embed_mode == "cache":
+            vector = self._cached_query(prompt)
+        elif embed_mode == "network":
             cached = self.vectors.get(self.embedder.key(prompt[:4000]))
             if cached is not None:
                 vector = self._vector_query(cached)
@@ -390,7 +427,8 @@ class MemoryHub:
             event_id=stable_id("evt", agent.agent_id, session, native), agent_id=agent.agent_id, session_id=session,
             native_event_id=native, turn_index=int(turn.get("turn_index", index)), device_id=self.device_id,
             space=project.space if project else "user/shared", project_id=project.project_id if project else "", cwd=cwd or "",
-            privacy_mode=self.projects.privacy(cwd), occurred_at=occurred, user_text=truncate(str(turn.get("user") or turn.get("user_text") or ""), 32000),
+            privacy_mode=self.projects.privacy(cwd), embedding_policy=self.projects.embedding_policy(cwd),
+            occurred_at=occurred, user_text=truncate(str(turn.get("user") or turn.get("user_text") or ""), 32000),
             assistant_text=truncate(str(assistant or ""), 32000), tools=list(turn.get("tools") or [])[:40],
         )
 
@@ -513,21 +551,32 @@ class MemoryHub:
 
     # ------------------------------------------------------------------ explicit memory API
     def remember(self, agent_id: str, content: str, cwd: str = "", scope: str = "project", session_id: str = "manual",
-                 memory_type: str = "fact", space: str = "") -> dict[str, Any]:
+                 memory_type: str = "fact", space: str = "", share: bool = False) -> dict[str, Any]:
         self.agent(agent_id)
         project = self._project(cwd)
         if not space:
             space = project.space if project and scope == "project" else "user/shared"
         if space.startswith("agent/") and space != f"agent/{agent_id}/private":
             raise PermissionError(f"{agent_id} cannot write to {space}")
+        privacy = self.projects.privacy(cwd)
+        # Explicit memory is a deliberate user command: it is never refused. In a private folder it
+        # stays local unless the caller explicitly asks to share it with the synced repository.
+        sync_remote = bool(share) or (privacy == "normal" and not space.startswith("agent/"))
+        if space.startswith("agent/"):
+            sync_remote = False
         project_id = project.project_id if project and space == project.space else ""
-        commit = self.cognition.remember(agent_id, content, space, project_id, session_id, memory_type, self.device_id)
-        return commit.model_dump(mode="json")
+        commit = self.cognition.remember(agent_id, content, space, project_id, session_id, memory_type, self.device_id,
+                                         sync_remote=sync_remote,
+                                         embedding_policy=self.projects.embedding_policy(cwd))
+        result = commit.model_dump(mode="json")
+        result.update({"shared": sync_remote, "privacy": privacy})
+        return result
 
     def recall(self, agent_id: str, query: str, cwd: str = "", limit: int = 10, session_id: str = "") -> dict[str, Any]:
         project = self._project(cwd)
         spaces = self.spaces_for(agent_id, project.space if project else "")
-        hits = self.recaller.search(query, spaces, limit=limit, min_relevance=0.05, vector=self._vector_for_text(query))
+        hits = self.recaller.search(query, spaces, limit=limit, min_relevance=0.05,
+                                    vector=self._vector_for_text(query, self.projects.embedding_policy(cwd)))
         lines = [memory_line(h.memory) for h in hits] + [line for line, _ in self._structure_lines(query, spaces, set())]
         self.runtime.log_delivery(agent_id, session_id, truncate(query, 500), [h.memory.id for h in hits], "recall-v2-api")
         return {
@@ -904,11 +953,12 @@ class MemoryHub:
 
         return create_backup(self.repository, destination, self.runtime)
 
-    def diagnostics(self) -> dict[str, Any]:
+    def diagnostics(self, cwd: str = "") -> dict[str, Any]:
         from .lifecycle import diagnose
 
         result = diagnose(self.repository, self.runtime)
         checks = result["checks"]
+        checks.extend(self._embedding_policy_checks(cwd))
         if not self.gateway.configured("extract"):
             checks.append({"name": "model", "status": "warning", "message": "还没有配置记忆抽取模型，对话只会保存原文。",
                            "action": "运行 mem setup 或 mem model use <预设>。", "details": {}})
@@ -940,3 +990,34 @@ class MemoryHub:
         elif any(c["status"] == "warning" for c in checks):
             result["status"] = "warning"
         return result
+
+    def _embedding_policy_checks(self, cwd: str) -> list[dict[str, Any]]:
+        """Tell the user when a local-only folder silently lost semantic recall."""
+        try:
+            if not self.embedder.configured() or self.embedder.is_local():
+                return []
+        except Exception:
+            return []
+        folders: list[str] = [cwd] if cwd else []
+        for project in self.repository.list_projects():
+            folders.extend(project.aliases.get(self.device_id, []))
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for folder in folders:
+            try:
+                path = Path(folder).expanduser().resolve()
+            except OSError:
+                continue
+            if not path.is_dir() or str(path) in seen:
+                continue
+            seen.add(str(path))
+            policy = self.projects.embedding_policy(str(path))
+            if policy != "local":
+                continue
+            out.append({
+                "name": f"embedding:{path}", "status": "warning",
+                "message": f"{path} 的向量策略是 local，但当前 embedding 是远程服务：该目录的语义召回已降级为全文、实体和时间/经历匹配。",
+                "action": '需要完整语义召回时，在该目录的 .agent-memory.json 写 "embedding": "remote" 显式放行；否则可配置本机 embedding（如 Ollama）。',
+                "details": {"folder": str(path), "privacy": self.projects.privacy(str(path)), "embedding": policy},
+            })
+        return out

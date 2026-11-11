@@ -1,4 +1,7 @@
 .venv/
+docs/manual/.venv/
+docs/manual/out/
+.manual-work/
 __pycache__/
 *.py[cod]
 .pytest_cache/
