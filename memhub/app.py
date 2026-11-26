@@ -129,6 +129,8 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         hub.initialize()
+        # Hooks run in worker threads; query rewriting hands its model calls to this loop.
+        hub.loop = asyncio.get_running_loop()
         stop = asyncio.Event()
 
         async def run_worker():
@@ -155,6 +157,7 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
             yield
         finally:
             stop.set()
+            hub.loop = None
             if task:
                 task.cancel()
                 try:

@@ -52,6 +52,17 @@ const short = (text, n) => (String(text || "").length > n ? `${String(text).slic
 const when = (iso) => (iso ? new Date(iso).toLocaleString("zh-CN", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "");
 const day = (ms) => new Date(ms).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 const escapeHTML = (text) => String(text ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+function percentile(values, p) {
+  const sorted = values.map(num).filter((value) => value > 0).sort((a, b) => a - b);
+  if (!sorted.length) return 1;
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))] || 1;
+}
+function logRadius(value, min, max, cap) {
+  if (!value) return min;
+  const span = Math.log1p(Math.max(cap, 1));
+  return min + (max - min) * Math.min(1, Math.log1p(value) / span);
+}
 
 function glowTexture() {
   const canvas = document.createElement("canvas");
@@ -130,6 +141,63 @@ export function mountGraph(container, data, { onSelect }) {
     if (!node.time) node.time = near.length ? Math.min(...near) : Date.now();
     if (!node.timeEnd) node.timeEnd = node.time;
   }
+
+  // ------------------------------------------------------------------ size semantics
+  // Size is usage, not graph degree: an entity is as big as the number of distinct
+  // conversations that mention it; a memory is as big as how often an Agent recalled it;
+  // an episode is as big as its number of steps. The user can switch the observation
+  // window between all-time and the last 90 days.
+  let sizeWindow = "all";
+  try {
+    const saved = localStorage.getItem("alma-graph-size-window");
+    if (saved === "90d" || saved === "all") sizeWindow = saved;
+  } catch (_error) { /* Storage can be disabled; the default still works. */ }
+  const entities = nodes.filter((n) => n.kind === "entity");
+  const memoryNodes = nodes.filter((n) => n.kind === "memory");
+  const caps = {
+    entity: { all: percentile(entities.map((n) => num(n.stats?.conversations_all)), 0.95),
+              "90d": percentile(entities.map((n) => num(n.stats?.conversations_90d)), 0.95) },
+    memory: { all: percentile(memoryNodes.map((n) => num(n.stats?.recalls_all)), 0.95),
+              "90d": percentile(memoryNodes.map((n) => num(n.stats?.recalls_90d)), 0.95) },
+    episode: percentile(nodes.filter((n) => n.kind === "episode").map((n) => num(n.stats?.steps)), 0.95),
+    entityRecall30: percentile(entities.map((n) => num(n.stats?.recalls_30d)), 0.95),
+    edge: { all: percentile(links.filter((l) => l.type === "relates").map((l) => num(l.weight_all)), 0.95),
+            "90d": percentile(links.filter((l) => l.type === "relates").map((l) => num(l.weight_90d)), 0.95) },
+    pair: { all: percentile((data.pairs || []).map((p) => num(p.all)), 0.9),
+            "90d": percentile((data.pairs || []).map((p) => num(p.d90)), 0.9) },
+  };
+  const sizeValue = (node) => {
+    const stats = node.stats || {};
+    if (node.kind === "entity") return num(sizeWindow === "90d" ? stats.conversations_90d : stats.conversations_all);
+    if (node.kind === "memory") return num(sizeWindow === "90d" ? stats.recalls_90d : stats.recalls_all);
+    if (node.kind === "episode") return num(stats.steps);
+    return 0;
+  };
+  function applySizes() {
+    for (const node of nodes) {
+      if (node.kind === "entity") node.radius = logRadius(sizeValue(node), 1.6, 5.2, caps.entity[sizeWindow]);
+      else if (node.kind === "memory") node.radius = logRadius(sizeValue(node), 1.15, 2.6, caps.memory[sizeWindow]);
+      else if (node.kind === "episode") node.radius = logRadius(sizeValue(node), 1.7, 3.4, caps.episode);
+      else if (node.kind === "core") node.radius = 2.2 + 0.4 * (node.level || 1);
+      else node.radius = node.kind === "agent" ? 3.6 : 0.55;
+      if (node.kind === "entity") {
+        const recall = num(node.stats?.recalls_30d);
+        const norm = recall ? Math.min(1, Math.log1p(recall) / Math.log1p(Math.max(caps.entityRecall30, 1))) : 0;
+        node.recallPulse = recall > 0;
+        node.haloStrength = 0.16 + 0.62 * norm;
+        node.haloScale = 3.4 + 1.1 * norm;
+      } else if (node.kind === "memory") {
+        node.recallPulse = false;
+        node.haloStrength = 0.55;
+        node.haloScale = 4.2;
+      } else {
+        node.recallPulse = false;
+        node.haloStrength = 0.55;
+        node.haloScale = node.kind === "event" ? 5 : 4.2;
+      }
+    }
+  }
+  applySizes();
   const maxLevel = Math.max(1, ...nodes.filter((n) => n.kind === "core").map((n) => n.level || 1));
 
   // Layers of the layered view, bottom to top. Insights get one plane per level.
@@ -236,19 +304,52 @@ export function mountGraph(container, data, { onSelect }) {
     // Force layout over entities only (relations and shared memories pull them together); the rest orbit them.
     const entities = nodes.filter((n) => n.kind === "entity");
     const p = new Map(entities.map((n) => [n, new THREE.Vector3().randomDirection().multiplyScalar(20 + Math.random() * 20)]));
-    const pairs = [];
-    for (const link of links) if (link.type === "relates") pairs.push([link.a, link.b, 1.0]);
+    // Pull entities together by how often one conversation mentioned both, not by how
+    // many edges exist. Explicit relations get a strong baseline; shared memories are a
+    // weaker fallback when no conversation count is available.
+    const strength = new Map();
+    const keyFor = (a, b) => (String(a.id) < String(b.id) ? `${a.id}|${b.id}` : `${b.id}|${a.id}`);
+    const addPair = (a, b, value) => {
+      if (!a || !b || a === b) return;
+      const key = keyFor(a, b);
+      strength.set(key, Math.max(strength.get(key) || 0, value));
+    };
+    const normPair = (value, cap) => (value ? Math.min(1, Math.log1p(value) / Math.log1p(Math.max(cap, 1))) : 0);
+    for (const pair of data.pairs || []) {
+      addPair(byId.get(pair.a), byId.get(pair.b), 0.22 + 1.25 * normPair(num(pair.all), caps.pair.all));
+    }
+    for (const link of links) {
+      if (link.type === "relates") addPair(link.a, link.b, 0.9 + 0.6 * normPair(num(link.weight_all), caps.edge.all));
+    }
     for (const node of nodes) {
       const about = node.out.filter((l) => l.type === "about").map((l) => l.b);
-      for (let i = 0; i < about.length; i += 1) for (let j = i + 1; j < about.length; j += 1) pairs.push([about[i], about[j], 0.35]);
+      for (let i = 0; i < about.length; i += 1) {
+        for (let j = i + 1; j < about.length; j += 1) {
+          const key = keyFor(about[i], about[j]);
+          if (!strength.has(key)) strength.set(key, 0.28);
+        }
+      }
+    }
+    const pairs = [...strength.entries()].map(([key, value]) => {
+      const [a, b] = key.split("|");
+      return [byId.get(a), byId.get(b), value];
+    }).filter(([a, b]) => a && b);
+    // Pre-compute pair degree for each entity so highly-connected nodes don't get
+    // pulled inward by the sum of all their attractions (degree-normalized repulsion).
+    const pairDegree = new Map();
+    for (const [a, b] of pairs) {
+      pairDegree.set(a, (pairDegree.get(a) || 0) + 1);
+      pairDegree.set(b, (pairDegree.get(b) || 0) + 1);
     }
     const d = new THREE.Vector3();
     let alpha = 1;
-    for (let iteration = 0; iteration < 260; iteration += 1) {
+    for (let iteration = 0; iteration < 280; iteration += 1) {
       const f = new Map(entities.map((n) => [n, new THREE.Vector3()]));
       for (let i = 0; i < entities.length; i += 1) {
         for (let j = i + 1; j < entities.length; j += 1) {
           d.subVectors(p.get(entities[i]), p.get(entities[j]));
+          // 1/d³ repulsion (original): strong at close range, falls off fast at distance.
+          // This preserves natural irregular clustering — isolated nodes stay isolated.
           const d2 = Math.max(d.lengthSq(), 1);
           d.multiplyScalar(900 / (d2 * Math.sqrt(d2)));
           f.get(entities[i]).add(d);
@@ -258,7 +359,12 @@ export function mountGraph(container, data, { onSelect }) {
       for (const [a, b, k] of pairs) {
         d.subVectors(p.get(b), p.get(a));
         const distance = Math.max(d.length(), 0.01);
-        d.multiplyScalar(((distance - 16) * 0.05 * k) / distance);
+        // Normalize attraction by geometric mean of pair degrees so hub nodes
+        // aren't pulled inward by the sum of all their pair attractions.
+        const degA = pairDegree.get(a) || 1;
+        const degB = pairDegree.get(b) || 1;
+        const normK = k;  // use raw strength — degree normalization kills the deep-space clustering contrast
+        d.multiplyScalar(((distance - 16) * 0.05 * normK) / distance);
         f.get(a).add(d);
         f.get(b).sub(d);
       }
@@ -372,11 +478,10 @@ export function mountGraph(container, data, { onSelect }) {
   for (const node of nodes) {
     const color = colorOf(node);
     const inactive = ["deprecated", "superseded"].includes(node.status);
-    node.radius = { agent: 3.6, event: 0.55, episode: 1.9, memory: 1.25, core: 2.2 + 0.4 * (node.level || 1), entity: 1.8 + Math.sqrt(node.degree) * 0.45 }[node.kind];
     node.baseOpacity = inactive ? 0.28 : 1;
     const mesh = new THREE.Mesh(node.kind === "episode" ? octahedron : sphere, track(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: node.baseOpacity })));
     mesh.userData.node = node;
-    const halo = new THREE.Sprite(track(new THREE.SpriteMaterial({ map: glow, color, transparent: true, opacity: 0.55 * node.baseOpacity,
+    const halo = new THREE.Sprite(track(new THREE.SpriteMaterial({ map: glow, color, transparent: true, opacity: node.haloStrength * node.baseOpacity,
       blending: THREE.AdditiveBlending, depthWrite: false })));
     node.mesh = mesh;
     node.halo = halo;
@@ -401,19 +506,47 @@ export function mountGraph(container, data, { onSelect }) {
     }
   }
 
+  // Persistent labels for the 15 most-mentioned entities — always visible, not just on hover.
+  const TOP_LABEL_COUNT = 15;
+  const topEntities = [...nodes.filter((n) => n.kind === "entity")]
+    .sort((a, b) => num(b.stats?.conversations_all) - num(a.stats?.conversations_all))
+    .slice(0, TOP_LABEL_COUNT);
+  for (const ent of topEntities) {
+    if (ent.sprite) {
+      // Mark existing sprite as persistent (default opacity 1 regardless of hover state)
+      ent.sprite.userData.persistent = true;
+      ent.sprite.material.opacity = 0.92;
+    }
+  }
+
   // Links: one LineSegments per type, light pulses flowing in the direction knowledge moved, and relation labels.
   const linkGroups = {};
   for (const [type, style] of Object.entries(LINKS)) {
     const group = links.filter((l) => l.type === type);
     if (!group.length) continue;
     const positions = new Float32Array(group.length * 6);
+    const colors = type === "relates" ? new Float32Array(group.length * 6) : null;
     const geometry = track(new THREE.BufferGeometry());
     geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const material = track(new THREE.LineBasicMaterial({ color: style.color, transparent: true,
+    if (colors) geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    const material = track(new THREE.LineBasicMaterial({ color: style.color, vertexColors: Boolean(colors), transparent: true,
       opacity: type === "captured" ? 0.2 : type === "relates" ? 0.8 : 0.5, blending: THREE.AdditiveBlending, depthWrite: false }));
     scene.add(new THREE.LineSegments(geometry, material));
-    linkGroups[type] = { group, positions, geometry, material, baseOpacity: material.opacity };
+    linkGroups[type] = { group, positions, colors, geometry, material, baseOpacity: material.opacity };
   }
+  function applyLinkWeights() {
+    const info = linkGroups.relates;
+    if (!info?.colors) return;
+    const cap = caps.edge[sizeWindow];
+    info.group.forEach((link, i) => {
+      const weight = num(sizeWindow === "90d" ? link.weight_90d : link.weight_all);
+      const t = weight ? Math.min(1, Math.log1p(weight) / Math.log1p(Math.max(cap, 1))) : 0;
+      const intensity = 0.3 + 0.7 * t;
+      for (let k = 0; k < 2; k += 1) info.colors.set([intensity, intensity, intensity], (i * 2 + k) * 3);
+    });
+    info.geometry.attributes.color.needsUpdate = true;
+  }
+  applyLinkWeights();
   for (const link of links) {
     if (link.type === "relates" && link.label) {
       link.sprite = textSprite(`${link.label}${link.status === "ended" ? "（已结束）" : ""}`, LINKS.relates.color, 36, 0.95);
@@ -453,6 +586,35 @@ export function mountGraph(container, data, { onSelect }) {
   const activeMaterial = track(new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(new THREE.LineSegments(activeGeometry, activeMaterial));
 
+  // Direction arrows: small cones at the target end of flow-direction edges, visible in layered view.
+  const arrowConeGeom = track(new THREE.ConeGeometry(0.28, 0.9, 6));
+  const flowLinks = links.filter((l) => LINKS[l.type]?.flow);
+  const arrowMeshes = flowLinks.map((link) => {
+    const color = LINKS[link.type].color;
+    const mesh = new THREE.Mesh(arrowConeGeom, track(new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.7, depthWrite: false })));
+    mesh.userData.link = link;
+    scene.add(mesh);
+    return mesh;
+  });
+  const _arrowDir = new THREE.Vector3();
+  const _arrowQuat = new THREE.Quaternion();
+  const _up = new THREE.Vector3(0, 1, 0);
+  function updateArrows() {
+    const show = view === "layered";
+    for (const mesh of arrowMeshes) {
+      const link = mesh.userData.link;
+      if (!show || !linkInView(link)) { mesh.visible = false; continue; }
+      _arrowDir.subVectors(link.b.pos, link.a.pos);
+      const len = _arrowDir.length();
+      if (len < 2) { mesh.visible = false; continue; }
+      _arrowDir.divideScalar(len);
+      _arrowQuat.setFromUnitVectors(_up, _arrowDir);
+      mesh.position.copy(link.b.pos).addScaledVector(_arrowDir, -1.4);
+      mesh.quaternion.copy(_arrowQuat);
+      mesh.visible = true;
+    }
+  }
+
   // ------------------------------------------------------------------ view state
   let view = "layered";
   let visibleUntil = Infinity;
@@ -461,22 +623,33 @@ export function mountGraph(container, data, { onSelect }) {
   for (const node of nodes) node.pos.copy(node.layout.layered.pos);
 
   function update(lerp) {
+    // Scale nodes by camera distance so they stay visually consistent when zooming.
+    // camBase is the typical fit() distance for the entities view; nodes shrink when
+    // the camera zooms in so they never overwhelm nearby content.
+    const camDist = camera.position.length();
+    const camBase = 180;
+    const distFactor = Math.min(1.0, Math.max(0.25, camDist / camBase));
+
     for (const node of nodes) {
       node.pos.lerp(node.layout[view].pos, lerp);
       node.scale += ((inView(node) ? node.radius : 0) - node.scale) * lerp;
       const s = Math.max(node.scale, 0.0001);
+      // Apply distance scaling only in entities view where zooming causes the most crowding.
+      const rs = view === "entities" ? s * distFactor : s;
       node.mesh.position.copy(node.pos);
-      node.mesh.scale.setScalar(s);
+      node.mesh.scale.setScalar(rs);
       node.halo.position.copy(node.pos);
-      node.halo.scale.setScalar(s * (node.kind === "event" ? 5 : 4.2));
-      node.halo.visible = s > 0.05;
+      node.halo.scale.setScalar(rs * node.haloScale);
+      node.halo.visible = rs > 0.05;
       if (node.orbit) {
         node.orbit.position.copy(node.pos);
-        node.orbit.scale.setScalar(s * 0.9);
+        node.orbit.scale.setScalar(rs * 0.9);
       }
       if (node.sprite) {
-        node.sprite.position.set(node.pos.x, node.pos.y + s + 2.4, node.pos.z);
-        node.sprite.visible = s > 0.3;
+        node.sprite.position.set(node.pos.x, node.pos.y + rs + 2.4, node.pos.z);
+        const threshold = node.kind === "entity" ? 2.3 : 0.3;
+        const persistent = node.sprite.userData.persistent;
+        node.sprite.visible = inView(node) && (rs > threshold || Boolean(node.labelPinned) || persistent);
       }
       if (node.ribbon) {
         const length = Math.abs(timeX(node.timeEnd) - timeX(node.time)) + 2;
@@ -484,6 +657,31 @@ export function mountGraph(container, data, { onSelect }) {
         node.ribbon.visible = on;
         node.ribbon.position.copy(node.pos);
         node.ribbon.scale.set(0.8, on ? length : 0.001, 0.8);
+      }
+    }
+
+    // Label anti-overlap in entities view: hide low-priority labels that crowd high-priority ones.
+    if (view === "entities") {
+      const w = container.clientWidth || 800;
+      const h = container.clientHeight || 600;
+      const OVERLAP_THRESHOLD = 56; // pixels
+      const labeled = nodes
+        .filter((n) => n.kind === "entity" && n.sprite?.visible)
+        .map((n) => {
+          const p = n.pos.clone().project(camera);
+          return { node: n, sx: (p.x + 1) * 0.5 * w, sy: (1 - p.y) * 0.5 * h,
+                   priority: num(n.stats?.conversations_all) };
+        })
+        .sort((a, b) => b.priority - a.priority);
+      const placed = [];
+      for (const item of labeled) {
+        const crowded = placed.some((o) => Math.hypot(o.sx - item.sx, o.sy - item.sy) < OVERLAP_THRESHOLD);
+        // Persistent labels (top-15) are allowed to stay even if crowded — they just never hide
+        if (crowded && !item.node.sprite.userData.persistent) {
+          item.node.sprite.visible = false;
+        } else {
+          placed.push(item);
+        }
       }
     }
     let reach = 20;
@@ -508,6 +706,7 @@ export function mountGraph(container, data, { onSelect }) {
       link.sprite.visible = linkInView(link) && (view === "entities" || activeLinks.has(link));
       link.sprite.position.copy(link.a.pos).add(link.b.pos).multiplyScalar(0.5).add(new THREE.Vector3(0, 1.6, 0));
     }
+    updateArrows();
   }
 
   // ------------------------------------------------------------------ overlays
@@ -526,11 +725,13 @@ export function mountGraph(container, data, { onSelect }) {
     `<div><b>记忆</b>${present("memory").map((t) => swatch(MEMORY_COLORS[t] ?? MEMORY_COLORS.fact, NAMES[t] || t)).join("")}${Array.from({ length: nodes.some((n) => n.kind === "core") ? maxLevel : 0 }, (_, k) => swatch(CORE_COLORS[Math.min(k, CORE_COLORS.length - 1)], `整合 L${k + 1}`)).join("")}</div>`,
     present("entity").length ? `<div><b>实体</b>${present("entity").map((t) => swatch(ENTITY_COLORS[t] ?? ENTITY_COLORS.other, NAMES[t] || t)).join("")}</div>` : "",
     `<div><b>关系</b>${Object.keys(linkGroups).map((t) => swatch(LINKS[t].color, LINKS[t].name)).join("")}</div>`,
+    `<div><b>大小</b>实体＝提到它的对话数 · 记忆＝自动召回次数 · 经历＝步数 · 整合＝层级（<span data-size-window>全量</span>）</div>`,
+    `<div><b>亮度</b>实体光晕＝近 30 天召回 · 连线＝同段对话共现</div>`,
   ].join("");
   const captions = {
     layered: "分层视图 · 光点沿“对话 → 经历 / 记忆 → 整合认识”流动",
     timeline: "时间线视图 · 从左到右是时间，每条泳道是一个 Agent，色带是一段经历",
-    entities: "实体关系视图 · 连线上写着实体之间的关系，记忆与经历围绕它们涉及的实体",
+    entities: "实体关系视图 · 球越大代表提到它的对话越多，光晕越亮代表近期被召回越多，连线越亮代表越常被同一段对话提到",
   };
   const viewButtons = {};
   const button = (text, onClick) => {
@@ -560,6 +761,80 @@ export function mountGraph(container, data, { onSelect }) {
     try { localStorage.setItem("alma-graph-glow", String(glowLevel)); } catch (_error) { /* no-op */ }
   });
 
+  const sizeControl = element(toolbar, "div", `${glass}display:flex;align-items:center;padding:2px;`);
+  element(sizeControl, "span", "color:#7d98a3;padding:0 6px 0 5px;white-space:nowrap;", "大小");
+  const sizeButtons = {};
+  const sizeLabels = { all: "全量", "90d": "近 90 天" };
+  const setSizeWindow = (key, persist = true) => {
+    sizeWindow = key;
+    applySizes();
+    applyLinkWeights();
+    for (const [name, button] of Object.entries(sizeButtons)) {
+      button.style.background = name === key ? "rgba(127,211,234,.22)" : "transparent";
+      button.style.color = name === key ? "#bff0ff" : "#9fb9c4";
+    }
+    const note = legend.querySelector("[data-size-window]");
+    if (note) note.textContent = sizeLabels[key];
+    if (persist) {
+      try { localStorage.setItem("alma-graph-size-window", key); } catch (_error) { /* no-op */ }
+    }
+  };
+  for (const key of ["all", "90d"]) {
+    const button = element(sizeControl, "button", "background:transparent;border:0;color:#9fb9c4;font-size:12px;padding:5px 9px;cursor:pointer;border-radius:7px;", sizeLabels[key]);
+    button.type = "button";
+    button.addEventListener("click", () => setSizeWindow(key));
+    sizeButtons[key] = button;
+  }
+  setSizeWindow(sizeWindow, false);
+
+  // ------------------------------------------------------------------ agent filter
+  // Chips in the toolbar let the user fade out everything that didn't come from a specific agent.
+  let activeAgentFilter = null;
+  function agentFilter(agentId) {
+    if (activeAgentFilter === agentId) {
+      // Toggle off — clear filter
+      activeAgentFilter = null;
+      for (const [id, b] of Object.entries(agentFilterButtons)) {
+        b.style.background = "transparent";
+        b.style.boxShadow = "none";
+      }
+      highlight(null);
+    } else {
+      activeAgentFilter = agentId;
+      for (const [id, b] of Object.entries(agentFilterButtons)) {
+        const on = id === agentId;
+        b.style.background = on ? "rgba(127,211,234,.22)" : "transparent";
+        b.style.boxShadow = on ? `0 0 8px ${hex(agentColor(id))}55` : "none";
+      }
+      // Keep all nodes reachable from this agent
+      const keep = new Set();
+      for (const node of nodes) {
+        if (node.kind === "agent" && node.id === agentId) { keep.add(node.id); continue; }
+        if (node.agent === agentId) { keep.add(node.id); continue; }
+      }
+      // Extend to entities and memories about the same events
+      for (const link of links) {
+        if (keep.has(link.a.id)) keep.add(link.b.id);
+      }
+      highlight(keep);
+    }
+  }
+  const agentFilterButtons = {};
+  if (agentIds.length > 1) {
+    // Left sidebar — vertical strip, shows full agent id, below the toolbar
+    const agentBar = element(container, "div",
+      `${base}${glass}left:12px;top:56px;display:flex;flex-direction:column;gap:4px;padding:8px 10px;z-index:2;max-width:200px;`);
+    element(agentBar, "div", "color:#7d98a3;font-size:10px;font-weight:650;letter-spacing:.06em;margin-bottom:2px;", "AGENT");
+    for (const id of agentIds) {
+      const b = element(agentBar, "button",
+        `color:${hex(agentColor(id))};font-size:11px;padding:4px 7px;cursor:pointer;background:transparent;border-radius:7px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;`,
+        escapeHTML(id));
+      b.title = id; // full id on hover
+      b.addEventListener("click", () => agentFilter(id));
+      agentFilterButtons[id] = b;
+    }
+  }
+
   // ------------------------------------------------------------------ provenance and explanations
   function chain(node) {
     const keep = new Set([node.id]);
@@ -585,14 +860,20 @@ export function mountGraph(container, data, { onSelect }) {
     bloomPass.strength = 0.85 * glowLevel;
     for (const node of nodes) {
       const on = !keep || keep.has(node.id);
-      node.halo.material.opacity = (on ? 0.55 * node.baseOpacity : 0.02) * glowLevel;
+      node.haloActive = on;
+      node.haloBaseOpacity = (on ? node.haloStrength * node.baseOpacity : 0.02) * glowLevel;
+      node.halo.material.opacity = node.haloBaseOpacity;
     }
   }
   function highlight(keep) {
     for (const node of nodes) {
       const on = !keep || keep.has(node.id);
       node.mesh.material.opacity = on ? node.baseOpacity : 0.05;
-      if (node.sprite) node.sprite.material.opacity = on ? 1 : 0.1;
+      if (node.sprite) {
+        // Persistent (top-entity) labels stay readable even when the node is dimmed.
+        const persistent = node.sprite.userData.persistent;
+        node.sprite.material.opacity = on ? 1 : (persistent ? 0.4 : 0.1);
+      }
       if (node.ribbon) node.ribbon.material.opacity = on ? 0.35 : 0.04;
     }
     applyGlow(keep);
@@ -641,6 +922,7 @@ export function mountGraph(container, data, { onSelect }) {
     if (node.kind === "episode") {
       const steps = (node.steps || []).map((s) => `<div style="margin:4px 0 0 4px"><span style="color:${hex(colorOf(node))}">${s.order}. ${NAMES[s.kind] || s.kind}</span> ${escapeHTML(s.text)} <span style="color:#7d98a3">${when(s.at)} · ${escapeHTML(String(s.agent).split("@")[0])}</span></div>`).join("");
       return title(`经历 · ${NAMES[node.status] || node.status} · ${when(node.t)} – ${when(node.t_end)}`, node.label)
+        + row("规模", `${num(node.stats?.steps)} 个步骤 · ${num(node.stats?.conversations_all)} 段对话`)
         + row("目标", escapeHTML(node.goal)) + `<div style="margin-top:6px;color:#7d98a3">过程</div>${steps}`
         + row("结果", escapeHTML(node.outcome)) + row("得出", names(via(node, "learned", "out")))
         + row("涉及", names(via(node, "about", "out"))) + row("在此之前", names(via(node, "precedes", "in")))
@@ -648,16 +930,23 @@ export function mountGraph(container, data, { onSelect }) {
     }
     if (node.kind === "entity") {
       const memories = via(node, "about", "in");
+      const stats = node.stats || {};
       const relation = (l, dir) => `<div style="margin:3px 0 0 4px">${dir === "out" ? escapeHTML(node.label) : names([l.a])} <span style="color:${hex(LINKS.relates.color)}">—${escapeHTML(l.label)}→</span> ${dir === "out" ? names([l.b]) : escapeHTML(node.label)}${l.status === "ended" ? ` <span style="color:#7d98a3">（${escapeHTML(l.valid_from)} – ${escapeHTML(l.valid_to)}，已结束）</span>` : l.valid_from ? ` <span style="color:#7d98a3">（${escapeHTML(l.valid_from)} 起）</span>` : ""}</div>`;
       const relations = [...node.out.filter((l) => l.type === "relates").map((l) => relation(l, "out")), ...node.in.filter((l) => l.type === "relates").map((l) => relation(l, "in"))].join("");
       return title(`实体 · ${NAMES[node.type] || node.type}`, node.label) + row("也叫", escapeHTML((node.aliases || []).join("、")))
+        + row("证据", `${num(stats.conversations_all)} 段对话 · ${num(stats.events_all)} 轮（近 90 天 ${num(stats.conversations_90d)} 段）`)
+        + row("使用", `近 30 天被召回 ${num(stats.recalls_30d)} 次 · 全量 ${num(stats.recalls_all)} 次`)
+        + row("最近出现", when(stats.last_seen))
         + (relations ? `<div style="margin-top:6px;color:#7d98a3">关系</div>${relations}` : "")
         + row(`${memories.filter((m) => m.kind !== "episode").length} 条记忆涉及它`, names(memories.filter((m) => m.kind !== "episode").slice(0, 8)))
         + row("相关经历", names(memories.filter((m) => m.kind === "episode")))
         + row("相关 Agent", names(agentsOf(memories.flatMap((m) => via(m, "extracted", "in"))))) ;
     }
     const sources = via(node, "extracted", "in");
+    const stats = node.stats || {};
     return title(`${node.kind === "core" ? `整合认识 · 第 ${node.level || 1} 层` : `记忆 · ${NAMES[node.type] || node.type}`} · ${NAMES[node.status] || node.status}`, node.label)
+      + row("使用", `自动召回 近 30 天 ${num(stats.recalls_30d)} 次 · 全量 ${num(stats.recalls_all)} 次`)
+      + row("来源对话", `${num(stats.conversations_all)} 段`)
       + row("来源", sources.length ? `${names(agentsOf(sources))} 在 ${sources.map((s) => when(s.t)).join("、")} 的对话中提取` : "")
       + row("出自经历", names(via(node, "learned", "in")))
       + row("整合自", names(via(node, "derived_from", "in"))) + row("涉及", names(via(node, "about", "out")))
@@ -666,7 +955,9 @@ export function mountGraph(container, data, { onSelect }) {
   }
   let selected = null;
   function select(node) {
+    if (selected) selected.labelPinned = false;
     selected = node;
+    if (node) node.labelPinned = true;
     highlight(node ? chain(node) : null);
     panel.style.display = node ? "block" : "none";
     if (!node) return;
@@ -682,7 +973,8 @@ export function mountGraph(container, data, { onSelect }) {
     const centre = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
     const span = Math.max(size.x, size.y, size.z, 40);
-    const distance = (span / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) * (view === "timeline" ? 1.15 : 1.5);
+    const distance = (span / 2 / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)))
+      * (view === "entities" ? 1.2 : view === "timeline" ? 1.15 : 1.5);
     const direction = { layered: new THREE.Vector3(0.62, 0.36, 0.72), timeline: new THREE.Vector3(0.05, 0.28, 1), entities: new THREE.Vector3(0.5, 0.45, 0.75) }[view];
     cameraGoal = { position: centre.clone().add(direction.normalize().multiplyScalar(distance)), target: centre };
     scene.fog.density = 0.4 / distance;
@@ -693,12 +985,88 @@ export function mountGraph(container, data, { onSelect }) {
     for (const [key, b] of Object.entries(viewButtons)) b.style.borderColor = key === name ? "rgba(255,215,122,.8)" : "rgba(110,200,230,.22)";
     caption.textContent = captions[name];
     controls.autoRotate = name !== "timeline";
+    // Show entity sub-mode buttons only in entities view
+    entityModeBar.style.display = name === "entities" ? "flex" : "none";
     if (selected) select(selected);
     fit();
   }
   viewButtons.layered = button("▤ 分层", () => setView("layered"));
   viewButtons.timeline = button("⟿ 时间线", () => setView("timeline"));
   viewButtons.entities = button("✺ 实体关系", () => setView("entities"));
+
+  // Entity sub-mode buttons (only visible when entities view is active)
+  let entityMode = "terrain"; // terrain | heat | volume
+  const entityModeBar = element(toolbar, "div",
+    `${glass}display:none;align-items:center;padding:2px;gap:0;`);
+  const entityModeBtns = {};
+  const entityModeLabels = { terrain: "默认", heat: "热度", volume: "体量" };
+  for (const [key, label_] of Object.entries(entityModeLabels)) {
+    const b = element(entityModeBar, "button",
+      "background:transparent;border:0;color:#9fb9c4;font-size:12px;padding:5px 9px;cursor:pointer;border-radius:7px;",
+      label_);
+    b.type = "button";
+    b.addEventListener("click", () => setEntityMode(key));
+    entityModeBtns[key] = b;
+  }
+
+  function setEntityMode(mode) {
+    entityMode = mode;
+    for (const [k, b] of Object.entries(entityModeBtns)) {
+      b.style.background = k === mode ? "rgba(127,211,234,.22)" : "transparent";
+      b.style.color = k === mode ? "#bff0ff" : "#9fb9c4";
+    }
+    applyEntityMode();
+    // Update legend caption
+    const modeDesc = {
+      terrain: "实体关系视图（默认）· 类型配色 · 大小＝提到它的对话数，点击查看关联",
+      heat: "热度视图 · 颜色和大小反映近 30 天被召回的次数，冷蓝→热红",
+      volume: "体量视图 · 大小反映被提到的对话总数",
+    }[mode];
+    caption.textContent = modeDesc;
+  }
+
+  function applyEntityMode() {
+    const entityNodes = nodes.filter((n) => n.kind === "entity");
+    for (const node of entityNodes) {
+      let color, radius;
+      if (entityMode === "heat") {
+        // Colour: cold blue → amber → hot red based on recalls_30d
+        const r30 = num(node.stats?.recalls_30d);
+        const norm = r30 ? Math.min(1, Math.log1p(r30) / Math.log1p(Math.max(caps.entityRecall30, 1))) : 0;
+        const cold = new THREE.Color(0x2d6fa3);
+        const warm = new THREE.Color(0xf4a51a);
+        const hot  = new THREE.Color(0xff4c2b);
+        const c = new THREE.Color();
+        if (norm < 0.5) c.lerpColors(cold, warm, norm * 2);
+        else c.lerpColors(warm, hot, (norm - 0.5) * 2);
+        color = c.getHex();
+        const baseR = r30 > 0 ? 2.5 : 1.0;
+        radius = baseR + 3.5 * norm;
+        node.baseOpacity = r30 > 0 ? 1 : 0.4;
+      } else if (entityMode === "volume") {
+        // Volume: type colour, size emphasises conversations_all with a wider range
+        color = ENTITY_COLORS[node.type] ?? ENTITY_COLORS.other;
+        radius = logRadius(sizeValue(node), 1.6, 7.0, caps.entity[sizeWindow]);
+        node.baseOpacity = 1;
+      } else {
+        // Default (terrain): do nothing — leave original sizes, colours, and opacities intact
+        continue;
+      }
+      node.radius = radius;
+      node.mesh.material.color.set(color);
+      node.halo.material.color.set(color);
+      if (node.sprite && !node.sprite.userData.persistent) {
+        node.sprite.material.color?.set(color);
+      }
+      node.mesh.material.opacity = node.baseOpacity;
+    }
+    // Reapply sizes when switching back to default so applySizes() values are live
+    if (entityMode === "terrain") applySizes();
+    applyGlow(null);
+  }
+
+  setEntityMode("terrain"); // set initial active button highlight
+
   let replay = null;
   button("▶ 按时间回放", () => {
     select(null);
@@ -708,6 +1076,24 @@ export function mountGraph(container, data, { onSelect }) {
     select(null);
     controls.autoRotate = view !== "timeline";
     fit();
+  });
+  const fullscreenBtn = button("⛶ 全屏", () => {
+    if (!document.fullscreenElement) {
+      container.requestFullscreen?.().then(() => {
+        // ResizeObserver fires, but call resize() immediately for snappy response
+        resize();
+      }).catch(() => {});
+      fullscreenBtn.textContent = "✕ 退出全屏";
+    } else {
+      document.exitFullscreen?.();
+      fullscreenBtn.textContent = "⛶ 全屏";
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    // Wait one frame for the browser to apply :fullscreen layout before reading clientWidth/Height.
+    requestAnimationFrame(() => { resize(); fit(); });
+    if (!document.fullscreenElement) fullscreenBtn.textContent = "⛶ 全屏";
+    else fullscreenBtn.textContent = "✕ 退出全屏";
   });
 
   // ------------------------------------------------------------------ interaction
@@ -730,7 +1116,20 @@ export function mountGraph(container, data, { onSelect }) {
     }
     const kind = { agent: "Agent", event: "原始对话", episode: `经历 · ${NAMES[node.status] || ""}`, memory: NAMES[node.type] || "记忆",
       core: `整合认识 · 第 ${node.level || 1} 层`, entity: NAMES[node.type] || "实体" }[node.kind];
-    tooltip.innerHTML = `<div style="color:${hex(colorOf(node))};font-weight:600">${escapeHTML(short(node.label, 90))}</div><div style="color:#7d98a3">${kind}${node.t ? ` · ${when(node.t)}` : ""} · 点击查看来龙去脉</div>`;
+    const stats = node.stats || {};
+    const details = [];
+    if (node.kind === "entity") {
+      details.push(`${num(stats.conversations_all)} 段对话提到它`, `${num(stats.memories)} 条记忆`);
+      details.push(`近 30 天召回 ${num(stats.recalls_30d)} 次 · 全量 ${num(stats.recalls_all)} 次`);
+    } else if (node.kind === "memory" || node.kind === "core") {
+      details.push(`自动召回 近 30 天 ${num(stats.recalls_30d)} 次 · 全量 ${num(stats.recalls_all)} 次`);
+      details.push(`来自 ${num(stats.conversations_all)} 段对话`);
+    } else if (node.kind === "episode") {
+      details.push(`${num(stats.steps)} 个步骤 · ${num(stats.conversations_all)} 段对话`);
+    }
+    tooltip.innerHTML = `<div style="color:${hex(colorOf(node))};font-weight:600">${escapeHTML(short(node.label, 90))}</div>`
+      + `<div style="color:#7d98a3">${kind}${node.t ? ` · ${when(node.t)}` : ""} · 点击查看来龙去脉</div>`
+      + (details.length ? `<div style="color:#9fb9c4;margin-top:3px">${details.join(" · ")}</div>` : "");
     const rect = container.getBoundingClientRect();
     tooltip.style.display = "block";
     tooltip.style.left = `${Math.min(event.clientX - rect.left + 14, rect.width - 330)}px`;
@@ -766,7 +1165,9 @@ export function mountGraph(container, data, { onSelect }) {
   let last = performance.now();
   const animate = () => {
     frame = requestAnimationFrame(animate);
-    if (container.offsetParent === null) return;
+    // Skip rendering when the container is hidden — but NOT when it is the fullscreen element
+    // (fullscreen elements have offsetParent === null, which would wrongly suppress the loop).
+    if (container.offsetParent === null && document.fullscreenElement !== container) return;
     const now = performance.now();
     // Time-based easing: transitions take about a second whatever the frame rate.
     const ease = 1 - Math.pow(0.004, Math.min((now - last) / 1000, 0.25));
@@ -817,6 +1218,9 @@ export function mountGraph(container, data, { onSelect }) {
         node.orbit.rotation.z = seconds * 0.6;
       }
       if (node.kind === "core") node.halo.scale.setScalar(Math.max(node.scale, 0.0001) * (4.2 + Math.sin(seconds * 2 + node.i) * 0.6));
+      if (node.kind === "entity" && node.recallPulse && node.haloActive) {
+        node.halo.material.opacity = node.haloBaseOpacity * (0.9 + 0.1 * Math.sin(seconds * 0.9 + node.i * 1.7));
+      }
       if (node.kind === "episode") node.mesh.rotation.y = seconds * 0.8 + node.i;
     }
     stars.rotation.y += 0.00015;

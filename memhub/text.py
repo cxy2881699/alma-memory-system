@@ -1,21 +1,23 @@
 """Mixed Chinese/English term extraction shared by indexing, recall and extraction.
 
-Latin text is split into words; CJK runs become overlapping two-character terms, so
-"支付用的哪家" still matches a memory about "支付方案" without a segmentation dictionary.
-When jieba is installed its search-mode words are added as extra terms.
+Latin text is split into words, and identifiers ("v1.2", "hub.py") are kept whole as well as in parts.
+CJK runs are segmented by jieba: real words ("阿莫西林", "支付") instead of every overlapping pair
+("吃阿", "户对"), which were noise in word rarity. Search mode also yields a long word's parts, so
+"记忆系统" still meets "记忆". Names the library knows (entities, categories) are added to the
+dictionary so they come out whole.
 """
 from __future__ import annotations
 
 import math
 import re
+import threading
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 MEMORY_CONTEXT_RE = re.compile(r"<memory_context>.*?</memory_context>\s*", re.S)
 _CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
 _LATIN = re.compile(r"[a-z0-9_]+(?:[.\-][a-z0-9_]+)*")
-# Function characters that make a CJK bigram useless as a search term.
-_CJK_STOP = set("的了吗呢吧啊呀哦嗯是在和与及或我你他她它们这那么个一也都就还把被给让哪什怎样些")
 _LATIN_STOP = {
     "the", "a", "an", "is", "are", "was", "be", "to", "of", "in", "on", "for", "and", "or", "it",
     "this", "that", "with", "as", "at", "by", "we", "i", "you", "my", "me", "do", "does", "what",
@@ -27,35 +29,85 @@ def strip_memory_context(text: str) -> str:
     return MEMORY_CONTEXT_RE.sub("", text or "").strip()
 
 
+# Characters that carry no topic on their own: a word made only of them is dropped.
+_CJK_STOP = set("的了吗呢吧啊呀哦嗯是在和与及或我你他她它们这那么个一也都就还把被给让哪什怎样些")
+# One-character words are kept when they can be the whole point of a short question ("吃", "读", "药");
+# these are the frequent ones that never are.
+_SINGLE_STOP = set("对用帮能要会有说做去来到想看上下中为从以而但很再又才将没不好多少过得着之其")
+_dictionary_lock = threading.Lock()
+# Each added name, with how it was segmented before it was added. Both forms are emitted, so text indexed
+# before the name was learned ("千帆 / 记忆") and text indexed after ("千帆记忆") still meet.
+_dictionary: dict[str, tuple[str, ...]] = {}
+
+
 @lru_cache(maxsize=1)
 def _jieba():
-    try:
-        import jieba  # type: ignore
+    import jieba
 
-        jieba.setLogLevel(60)
-        return jieba
-    except Exception:
-        return None
+    jieba.setLogLevel(60)
+    jieba.initialize()
+    return jieba
+
+
+def add_words(words: Iterable[str]) -> int:
+    """Teach the segmenter names it would otherwise split ("千帆记忆" → 千帆 / 记忆). Returns how many were new.
+
+    Only CJK names of 2..20 characters are added; Latin names are already split on spaces and punctuation."""
+    global _dictionary
+    fresh = {w.strip().casefold() for w in words if w and 2 <= len(w.strip()) <= 20 and _CJK_RUN.fullmatch(w.strip())}
+    with _dictionary_lock:
+        fresh -= _dictionary.keys()
+        if not fresh:
+            return 0
+        seg = _jieba()
+        pieces = {w: tuple(p for p in seg.lcut(w) if p != w) for w in fresh}
+        for word in sorted(fresh):
+            seg.add_word(word, freq=max(seg.dt.suggest_freq(word, tune=False), 10))
+        _dictionary = {**_dictionary, **pieces}  # replaced whole: readers never see a half-built map
+    return len(fresh)
+
+
+def dictionary() -> frozenset[str]:
+    return frozenset(_dictionary)
+
+
+def is_guess(word: str) -> bool:
+    """A CJK word jieba's HMM made up ("库用" from 组件库用哪个); real words are in its dictionary or ours."""
+    return bool(_CJK_RUN.fullmatch(word)) and len(word) > 1 and word not in _jieba().dt.FREQ and word not in _dictionary
+
+
+def is_everyday(word: str) -> bool:
+    """A single Chinese character ("存", "新"): too loose to name a topic by itself."""
+    return len(word) == 1 and bool(_CJK_RUN.fullmatch(word))
+
+
+def _keep(word: str, out: dict[str, None]) -> None:
+    if all(ch in _CJK_STOP for ch in word) or (len(word) == 1 and word in _SINGLE_STOP):
+        return
+    out[word] = None
+
+
+def _cjk_terms(run: str, out: dict[str, None]) -> None:
+    seg = _jieba()
+    learned = _dictionary
+    for word in seg.cut_for_search(run, HMM=True):
+        _keep(word, out)
+        if word in learned:
+            for piece in learned[word]:
+                _keep(piece, out)
+        elif len(word) > 1 and word not in seg.dt.FREQ:
+            # Guessed by the HMM, not a known word: "隐式" is right, "库用" (组件库用哪个) is not.
+            # Its dictionary pieces are kept too, so a wrong guess still leaves the real words.
+            for piece in seg.lcut(word, HMM=False):
+                _keep(piece, out)
 
 
 def terms(text: str) -> list[str]:
     """Return de-duplicated search terms in first-seen order."""
     text = (text or "").casefold()
     out: dict[str, None] = {}
-    seg = _jieba()
     for run in _CJK_RUN.findall(text):
-        if len(run) == 1:
-            if run not in _CJK_STOP:
-                out[run] = None
-            continue
-        for i in range(len(run) - 1):
-            gram = run[i:i + 2]
-            if gram[0] not in _CJK_STOP and gram[1] not in _CJK_STOP:
-                out[gram] = None
-        if seg is not None:
-            for word in seg.cut_for_search(run):
-                if len(word) > 2:
-                    out[word] = None
+        _cjk_terms(run, out)
     for word in _LATIN.findall(text):
         if len(word) >= 2 and word not in _LATIN_STOP:
             out[word] = None
@@ -114,6 +166,18 @@ def time_range(text: str, now: datetime | None = None) -> tuple[str, str] | None
     if span is None:
         return None
     return span[0].astimezone(timezone.utc).isoformat(), span[1].astimezone(timezone.utc).isoformat()
+
+
+_HISTORICAL = re.compile(
+    r"上次|之前|当时|当初|那年|那次|上一次|最早|第一次|曾经|以前"
+    r"|\b(?:last time|previously|back when|originally|first time|used to)\b",
+    re.IGNORECASE,
+)
+
+
+def is_historical(query: str) -> bool:
+    """The question is about a past point in time rather than now, so age should not affect ranking."""
+    return bool(_HISTORICAL.search(query or ""))
 
 
 def truncate(text: str, limit: int) -> str:

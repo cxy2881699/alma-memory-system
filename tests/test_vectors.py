@@ -84,3 +84,29 @@ async def test_extraction_sees_paraphrased_known_memories(hub, two_agents):
     await hub.process_pending()
     known = fake.calls[0][1]["KNOWN_MEMORIES"]
     assert any("Polar" in m["content"] for m in known)
+
+
+def audit_kinds(hub) -> list[str]:
+    return [row["kind"] for row in hub.runtime.db.execute("SELECT kind FROM events_log")]
+
+
+def test_vector_timeout_is_audited(hub, two_agents):
+    _, b = two_agents
+    enable_fake_vectors(hub, delay=1.6)
+    hub.hook_recall(b, "slow", "收款平台选的谁")
+    assert "recall.vector_timeout" in audit_kinds(hub)
+
+
+def test_vector_degraded_only_when_configured_but_held_back(hub, two_agents, project_dir):
+    import json
+    from pathlib import Path
+
+    _, b = two_agents
+    hub.hook_recall(b, "s0", "收款平台选的谁")
+    assert "recall.vector_degraded" not in audit_kinds(hub)  # no embedding configured: nothing to report
+    enable_fake_vectors(hub)
+    hub.hook_recall(b, "s1", "收款平台选的谁")
+    assert "recall.vector_degraded" not in audit_kinds(hub)  # network mode: not degraded
+    (Path(project_dir) / ".agent-memory.json").write_text(json.dumps({"embedding": "skip"}))
+    hub.hook_recall(b, "s2", "收款平台选的谁", cwd=project_dir)
+    assert "recall.vector_degraded" in audit_kinds(hub)

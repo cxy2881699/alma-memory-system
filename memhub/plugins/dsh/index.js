@@ -80,7 +80,7 @@ export function apply(ctx, config = {}) {
       const key = sessionKey(session);
       const type = event?.type;
       if (type === "turn/start") {
-        turns.set(key, { user: [], assistant: [], tools: [], cwd: session?.cwd || session?.workingDirectory || "" });
+        turns.set(key, { user: [], assistant: [], tools: [], cwd: session?.header?.cwd || session?.cwd || session?.workingDirectory || "" });
         return;
       }
       const turn = turns.get(key);

@@ -1,0 +1,6 @@
+{
+  "name": "pi-alma-memory",
+  "version": "0.3.0",
+  "private": true,
+  "pi": { "extensions": ["./index.ts"] }
+}

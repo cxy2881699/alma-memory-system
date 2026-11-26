@@ -152,3 +152,106 @@ async def test_remote_test_connection(store):
     async with mock_client(lambda request: chat_response("OK")) as client:
         result = await ModelGateway(store, client=client).test_connection("extract")
     assert result["ok"] is True and result["mode"] == "openai" and result["model"] == "chat-override"
+
+
+def test_rewrite_purposes_never_fall_back_to_extraction(store):
+    configure_remote(store, purpose="extract")
+    gateway = ModelGateway(store)
+    assert not gateway.configured("rewrite_classify") and not gateway.configured("rewrite_expand")
+    configure_remote(store, purpose="rewrite_expand")
+    assert gateway.configured("rewrite_expand") and not gateway.configured("rewrite_classify")
+
+
+@pytest.mark.asyncio
+async def test_rewrite_purpose_generates_json(store):
+    configure_remote(store, purpose="rewrite_expand")
+    gateway = ModelGateway(store, client=mock_client(lambda request: chat_response('{"reformulated_queries": ["q"]}')))
+    assert await gateway.generate_json("rewrite_expand", "system", {"prompt": "p"}) == {"reformulated_queries": ["q"]}
+    assert "reformulated_queries" in load_prompt("rewrite_expand")
+    assert "intent" in load_prompt("rewrite_classify")
+
+
+@pytest.mark.parametrize("base_url,local", [
+    ("http://127.0.0.1:11434/v1", True), ("http://localhost:8000/v1", True),
+    ("https://models.example/v1", False), ("http://user:pw@127.0.0.1/v1", False),
+])
+def test_is_local_by_purpose(store, base_url, local):
+    store.set_config("model_providers", [{"id": "p", "base_url": base_url, "model": "m", "api_type": "openai"}])
+    store.set_config("model_purposes", {"rewrite_expand": {"provider_id": "p", "model": "m"}})
+    gateway = ModelGateway(store)
+    assert gateway.is_local("rewrite_expand") is local
+    assert gateway.is_local("rewrite_classify") is False  # not configured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", [None, "minimal"])
+async def test_reasoning_effort_is_sent_only_when_configured(store, effort):
+    configure_remote(store, purpose="rewrite_expand")
+    if effort:
+        purposes = store.get_config("model_purposes")
+        purposes["rewrite_expand"]["reasoning_effort"] = effort
+        store.set_config("model_purposes", purposes)
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return chat_response('{"reformulated_queries": []}')
+
+    gateway = ModelGateway(store, client=mock_client(handler))
+    await gateway.generate_json("rewrite_expand", "system", {})
+    assert bodies[0].get("reasoning_effort") == effort
+
+
+def test_unknown_reasoning_effort_is_rejected(store):
+    configure_remote(store, purpose="rewrite_expand")
+    purposes = store.get_config("model_purposes")
+    purposes["rewrite_expand"]["reasoning_effort"] = "none"
+    store.set_config("model_purposes", purposes)
+    with pytest.raises(ModelGatewayConfigError):
+        ModelGateway(store)._route("rewrite_expand")
+
+
+def fixed_temperature_handler(bodies: list[dict]):
+    """A provider that, like kimi-k3 on Ark, rejects any temperature other than its default."""
+    def handler(request):
+        body = json.loads(request.content)
+        bodies.append(body)
+        if body.get("temperature", 1) != 1:
+            return httpx.Response(400, json={"error": {"message": "`temperature` only 1 is allowed for this model"}})
+        return chat_response('{"ok": true}')
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_model_with_a_fixed_temperature_is_retried_without_it_and_remembered(store):
+    configure_remote(store)
+    bodies: list[dict] = []
+    async with mock_client(fixed_temperature_handler(bodies)) as client:
+        gateway = ModelGateway(store, client=client)
+        assert await gateway.generate_json("extract", "system", {}) == {"ok": True}
+        assert await gateway.generate_json("extract", "system", {}) == {"ok": True}
+    assert [b.get("temperature") for b in bodies] == [0, None, None]
+
+
+@pytest.mark.asyncio
+async def test_fixed_temperature_also_applies_to_the_connection_test(store):
+    configure_remote(store)
+    bodies: list[dict] = []
+    async with mock_client(fixed_temperature_handler(bodies)) as client:
+        assert (await ModelGateway(store, client=client).test_connection("extract"))["ok"] is True
+    assert "temperature" not in bodies[-1]
+
+
+@pytest.mark.asyncio
+async def test_other_bad_requests_are_not_retried(store):
+    configure_remote(store)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(400, json={"error": {"message": "max_tokens is too large"}})
+
+    async with mock_client(handler) as client:
+        with pytest.raises(ModelGatewayHTTPError, match="HTTP 400"):
+            await ModelGateway(store, client=client).generate_json("extract", "system", {})
+    assert len(calls) == 1

@@ -22,6 +22,57 @@ DEFAULTS: dict[str, Any] = {
             "原文", "原话", "当时", "详细回忆", "深度回忆", "查一下记忆", "之前的代码", "之前怎么",
             "上次怎么", "原始记录", "deep recall", "original text", "what exactly did",
         ],
+        # Query rewriting: used when the rule gate matches and a rewrite_expand model is configured.
+        "rewrite_enabled": True,
+        # Seconds from the start of the hook: the rewrite chain is waited for this long; a later result
+        # is injected at the next tool call instead.
+        "rewrite_wait_s": 1.5,
+        # Seconds from the start of the hook: rewritten queries not embedded by then search without vectors.
+        # The hook client gives up at 2.3 s, so this leaves room for the searches and the response.
+        "rewrite_embed_deadline_s": 1.7,
+        # A rewrite finishing later than this is dropped instead of being injected into a later turn.
+        "rewrite_late_window_s": 10.0,
+        # Embedding timeout for rewritten queries on the late path.
+        "late_embed_timeout_s": 3.0,
+        "rrf_k": 60,
+        # Word rarity: words in more than this share of memories and user turns carry no meaning for recall.
+        # Below `idf_min_docs` documents the counts are too thin to call any word common.
+        "idf_enabled": True,
+        "idf_common_df_ratio": 0.15,
+        "idf_min_docs": 50,
+        # Inject a memory only when a strong signal ties it to the question: enough of the question's rare
+        # words, a close embedding, a named entity, or the period a recap asks about. None at all: inject nothing.
+        "gate_enabled": True,
+        "gate_min_coverage": 0.20,
+        "gate_min_cosine": 0.45,
+        # ...and at least this much above the library's 90th-percentile similarity to the question.
+        "gate_cosine_margin": 0.08,
+        # Rank fusion: each route ranks on its own, then weighted RRF orders the candidates.
+        "rrf_enabled": True,
+        "route_weights": {"lexical": 1.0, "vector": 1.0, "graph": 0.8, "time": 0.8, "rewrite": 0.7,
+                          "category": 0.8, "scene": 0.8, "signature": 1.0},
+        # Routes over write-time understanding: the categories a question names (阿莫西林 → 青霉素类),
+        # the scene a memory is needed in (applies_when, embedded on its own) and exact error codes.
+        "understood_routes_enabled": True,
+        # A scene vouches at this cosine, and with enough scenes also `gate_cosine_margin` above the 90th percentile.
+        "scene_min_cosine": 0.50,
+        # Within one turn, a memory whose vector is this close to an already chosen one is a repeat.
+        "dedup_enabled": True,
+        "dedup_cosine": 0.92,
+        # One short line under each of the first `context_items` memories: its earlier wording when it
+        # changed, else the process (episode) it came from, else the user's original words. Never alone.
+        "attach_enabled": True,
+        "context_items": 2,
+        "context_chars": 200,
+        # Look-backs and references also search with this many recent turns of the session (no model call).
+        "context_turns": 2,
+        "context_chars_per_turn": 600,
+    },
+    "session_history": {
+        # Prompts kept per session, how many are shown to the rewrite model, and how much of each.
+        "keep_turns": 5,
+        "rewrite_turns": 3,
+        "prompt_max_chars": 300,
     },
     "embedding": {
         # Vector recall is used only when an embedding model is configured.

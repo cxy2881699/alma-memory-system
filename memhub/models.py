@@ -53,6 +53,11 @@ class Claim(str, Enum):
     user_instruction = "user_instruction"  # the user asked for something to be done
     user_fact = "user_fact"                # the user stated a fact, experience, or preference
     agent_action = "agent_action"          # the Agent itself performed an operation
+    agent_observation = "agent_observation"  # the Agent observed the memory system, a tool or a search result
+
+
+# Kept for the activity record but never injected as user knowledge.
+NOT_RECALLED_CLAIMS = frozenset({Claim.agent_action, Claim.agent_observation})
 
 
 class Evidence(BaseModel):
@@ -154,6 +159,15 @@ class Memory(BaseModel):
     keywords: list[str] = Field(default_factory=list)
     # Entity ids this memory is about (graph ABOUT edges).
     entities: list[str] = Field(default_factory=list)
+    # Write-time understanding. inference: what follows from the content that the user did not say.
+    inference: str = ""
+    # When this memory is needed ("问某种药能不能吃时"); embedded on its own, never in the lexical index.
+    applies_when: str = ""
+    domain: str = ""
+    # From the most specific to the broadest: ["青霉素类", "抗生素", "药物"].
+    categories: list[str] = Field(default_factory=list)
+    # Typical members of categories[0] ("阿莫西林"), guessed by the model: graph edges only, never words.
+    category_members: list[str] = Field(default_factory=list)
     source_agent: str
     policy_version: str = "extract-v2"
     model_version: str = ""
@@ -161,7 +175,16 @@ class Memory(BaseModel):
     embedding_policy: EmbeddingPolicy = "inherit"
 
     def searchable_text(self) -> str:
-        return " ".join([self.content, self.conditions, " ".join(self.keywords)])
+        text = " ".join([self.content, self.conditions, " ".join(self.keywords)])
+        # Appended only when present: a memory without them keeps its old text, so its cached vector stays valid.
+        understood = " ".join(filter(None, [self.inference, " ".join(self.categories)]))
+        return f"{text} {understood}" if understood else text
+
+    def taxonomy_edges(self) -> list[tuple[str, str]]:
+        """(narrower, broader) pairs: each category in the chain, and each member of the most specific one."""
+        chain = list(zip(self.categories, self.categories[1:]))
+        members = [(m, self.categories[0]) for m in self.category_members] if self.categories else []
+        return list(dict.fromkeys(chain + members))
 
     def event_ids(self) -> set[str]:
         return {e.event_id for e in self.evidence if e.role != "memory"}

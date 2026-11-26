@@ -119,3 +119,23 @@ def test_lagging_graph_catches_up_from_git(graph_hub):
     hub.initialize()
     assert hub.index.generation != generation and hub.db_status()["in_sync"]
     assert hub.recall(a, "部署 Fly.io")["items"]
+
+
+@pytest.mark.asyncio
+async def test_categories_and_taxonomy_match_the_embedded_index(graph_hub):
+    from test_understanding import ALLERGY, RECALLABLE, SPACES
+
+    hub = graph_hub
+    a = hub.register_agent("claude-code", "claude")["agent_id"]
+    use_fake_gateway(hub, [{"memories": [ALLERGY]}])
+    event = SourceEvent(event_id="evt_cat1", agent_id=a, session_id="s", occurred_at=utcnow(), user_text="我对青霉素过敏")
+    hub.cognition.ingest_many([event], author=a)
+    await hub.process_pending()
+    memory = hub.repository.list_memories()[0]
+    found = hub.index.memories_in_categories(["阿莫西林"], SPACES, RECALLABLE)
+    assert [(r["memory"].id, r["category"], r["hops"], r["rank"]) for r in found] == [(memory.id, "青霉素类", 1, 0)]
+    assert hub.index.categories_in(SPACES, RECALLABLE) == {"青霉素类": 1, "抗生素": 1, "药物": 1}
+    hub.rebuild()
+    assert len(hub.index.memories_in_categories(["抗生素"], SPACES, RECALLABLE)) == 1
+    hub.deprecate(memory.id)
+    assert hub.index.memories_in_categories(["阿莫西林"], SPACES, ["deprecated"]) == []

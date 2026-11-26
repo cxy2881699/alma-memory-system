@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 
 EVENT_NAMES = {"recall": "UserPromptSubmit", "mid": "PostToolUse", "start": "SessionStart"}
-DEADLINES = {"recall": 2.6, "mid": 1.2, "start": 1.8, "capture": 6.0}
+DEADLINES = {"recall": 2.6, "mid": 1.2, "start": 1.8, "capture": 6.0, "notify": 6.0}
 
 
 class Deadline(Exception):
@@ -136,6 +136,32 @@ def run(event: str, agent: str, home: Path, raw: str) -> object:
         return None  # Cursor also runs ~/.claude hooks; its own hooks handle the turn
     hub, token = config.get("hub_url", "http://127.0.0.1:8787"), config["token"]
     session, cwd = session_of(kind, data), cwd_of(data)
+    if event == "notify":
+        # Codex's notify callback fires once per finished turn with the complete exchange,
+        # so capture never depends on the rollout file format.
+        if str(data.get("type") or "") != "agent-turn-complete":
+            return None
+        session = str(data.get("thread-id") or data.get("thread_id") or session or "")
+        inputs = data.get("input-messages") or data.get("input_messages") or []
+        user_text = inputs[-1] if isinstance(inputs, list) and inputs else ""
+        assistant_text = str(data.get("last-assistant-message") or data.get("last_assistant_message") or "")
+        if not session or not (user_text or assistant_text):
+            return None
+        body = {"session_id": session, "cwd": str(data.get("cwd") or cwd), "turns": [{
+            "native_turn_id": str(data.get("turn-id") or data.get("turn_id") or ""),
+            "occurred_at": time.time(), "user_text": str(user_text),
+            "assistant_text": assistant_text, "tools": [],
+        }]}
+        try:
+            _post(hub + "/v1/turns", token, body, 5.0)
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500:
+                _spool(home, config, "turns", body)
+            _log(home, f"notify {agent}: HTTP {exc.code}")
+        except Exception as exc:
+            _spool(home, config, "turns", body)
+            _log(home, f"notify {agent}: spooled ({type(exc).__name__})")
+        return None
     if event == "capture":
         transcript_path = data.get("transcript_path") or ""
         body = {"session_id": session, "transcript_path": transcript_path, "cwd": cwd,
@@ -177,7 +203,7 @@ def run(event: str, agent: str, home: Path, raw: str) -> object:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Agent Memory Hub hook")
-    parser.add_argument("event", choices=["recall", "mid", "start", "capture"])
+    parser.add_argument("event", choices=["recall", "mid", "start", "capture", "notify"])
     parser.add_argument("--agent", required=True)
     parser.add_argument("--home", default=os.environ.get("MEMHUB_HOME", "~/.agent-memory"))
     args = parser.parse_args(argv)

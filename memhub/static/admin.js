@@ -55,6 +55,7 @@
     user_instruction: "用户指令",
     user_fact: "用户事实",
     agent_action: "Agent 操作",
+    agent_observation: "Agent 观察",
     explicit: "用户明说",
     observed: "观察所得",
     inferred: "推断",
@@ -750,7 +751,8 @@
     select.value = activity.agent;
     $("activity-agents").replaceChildren(...agents.map((a) =>
       make("span", "", `${a.agent_id}：最近上传 ${a.last_capture ? timestamp(a.last_capture) : "从未"} · `
-        + `最近召回 ${a.last_recall ? timestamp(a.last_recall) : "从未"}`)));
+        + `最近召回 ${a.last_recall ? timestamp(a.last_recall) : "从未"}`
+        + (a.unparsed ? ` · ${a.unparsed} 个会话文件未解析` : ""))));
     const list = $("activity-list");
     list.replaceChildren();
     const items = Array.isArray(data.items) ? data.items : [];
@@ -812,7 +814,7 @@
         make("span", "pill neutral", `${(item.memories || []).length} 条`));
       const meta = make("div", "item-meta");
       append(meta, make("span", "", item.agent_id), make("span", "", date(item.created_at)), make("span", "", item.strategy));
-      append(card, top, meta, memoriesOrEmpty(item.memories || [], "这一轮没有相关记忆，没有注入。"));
+      append(card, top, meta, memoriesOrEmpty(item.memories || [], "无相关记忆：库里没有和这个问题相关的内容，本轮没有注入。"));
       list.append(card);
     }
   }

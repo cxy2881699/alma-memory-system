@@ -113,3 +113,29 @@ def test_status_reports_needs_model_without_network(hub, two_agents):
     assert status["device_name"] == "macmini"
     assert status["sync"]["state"] == "not_configured"
     assert status["agents"] == 2
+
+
+def test_history_window_excludes_current_turn_and_is_bounded(hub, two_agents):
+    _, b = two_agents
+    for i in range(1, 8):
+        hub.hook_recall(b, "s", f"第{i}轮问题")
+    def prompts(limit):
+        return [row["prompt"] for row in hub.runtime.get_session_prompt_history(b, "s", limit)]
+
+    assert prompts(3) == ["第5轮问题", "第6轮问题", "第7轮问题"]
+    assert prompts(10) == [f"第{i}轮问题" for i in range(3, 8)]  # keep_turns=5
+    assert hub.runtime.get_session_prompt_history(b, "other", 3) == []
+    assert hub.runtime.get_session_prompt_history(b, "", 3) == []
+
+
+def test_route_model_points_a_purpose_at_an_existing_provider(hub):
+    import pytest
+
+    hub.runtime.set_config("model_providers", [{"id": "ark", "base_url": "https://ark.example/v1", "model": "m", "api_type": "openai"}])
+    hub.route_model("rewrite_expand", "ark", "qwen3-8b-20250429")
+    assert hub.runtime.get_config("model_purposes")["rewrite_expand"] == {"provider_id": "ark", "model": "qwen3-8b-20250429"}
+    assert hub.gateway.configured("rewrite_expand")
+    with pytest.raises(ValueError):
+        hub.route_model("rewrite_expand", "missing", "m")
+    with pytest.raises(ValueError):
+        hub.route_model("nonsense", "ark", "m")

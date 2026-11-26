@@ -263,6 +263,8 @@ mem correct <记忆ID> "正确内容"
 mem forget <记忆ID>               # 弃用：历史保留，可以撤销
 mem undo <记忆ID>                 # 撤销上一次修改
 mem forget-event <事件ID>         # 弃用一段原始对话，以及只由它得出的记忆
+mem cleanup meta                  # 列出"检索无命中"这类关于记忆系统自身的记录，写入待确认文件
+mem cleanup meta --apply <文件>   # 确认后弃用文件里剩下的条目
 mem projects                      # 查看项目
 mem status
 mem doctor                        # 可操作的诊断，例如"某个 Agent 的捕获钩子可能失效"
@@ -324,6 +326,9 @@ mem model presets                     # ark、deepseek、qwen、openai、ollama�
 mem model use ark --key <你的Key>     # 一步配好抽取模型和向量模型
 mem model embedding <提供方> <模型>
 mem model test embedding
+# 可选：指代和回溯类问题（"上次那个报错"）先改写再检索；不配置时召回行为不变
+mem model route rewrite_expand   ark qwen3-8b-20250429
+mem model route rewrite_classify ark qwen3-0-6b-20250429   # 可选的前置分类，省掉不必要的改写
 ```
 
 ## 接入自己的 Agent

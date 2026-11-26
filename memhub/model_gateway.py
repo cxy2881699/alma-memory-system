@@ -28,9 +28,11 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 if TYPE_CHECKING:
     from .runtime import RuntimeStore
 
-CHAT_PURPOSES = frozenset({"extract", "consolidate"})
+# rewrite_* never fall back to another purpose: when they are not configured, query rewriting is skipped.
+CHAT_PURPOSES = frozenset({"extract", "consolidate", "rewrite_classify", "rewrite_expand"})
 PURPOSES = CHAT_PURPOSES | {"embedding"}
 PURPOSE_ALIASES = {"sleep": "consolidate", "deep": "consolidate"}
+REASONING_EFFORTS = ("minimal", "low", "medium", "high")
 REDACTED = "[REDACTED]"
 PROMPT_DIR = Path(__file__).parent / "prompts"
 
@@ -112,6 +114,8 @@ class PurposeConfig(BaseModel):
 
     provider_id: str = Field(min_length=1)
     model: str = ""
+    # Sent as-is to providers that support it (e.g. Ark: minimal / low / medium / high; minimal = no thinking).
+    reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
 
 
 class BudgetConfig(BaseModel):
@@ -125,6 +129,7 @@ class BudgetConfig(BaseModel):
 class _Route:
     provider: ProviderConfig
     model: str
+    reasoning_effort: str | None = None
 
     @property
     def version(self) -> str:
@@ -147,7 +152,8 @@ _TOKEN_RE = re.compile(
     r"|xox[baprs]-[A-Za-z0-9-]{10,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
-    r"|mem_[A-Za-z0-9_-]{20,}"
+    # Agent tokens are "mem_" + 32 url-safe characters; memory ids ("mem_" + 20 hex) must stay readable.
+    r"|mem_[A-Za-z0-9_-]{24,}"
     r")\b"
 )
 _SECRET_FIELD = (
@@ -262,6 +268,15 @@ async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
     await process.communicate()
 
 
+def _without_temperature(body: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in body.items() if k != "temperature"}
+
+
+def _rejects_temperature(response: httpx.Response) -> bool:
+    """Some models (e.g. kimi-k3 on Ark) only accept their default temperature and answer 400 otherwise."""
+    return response.status_code == 400 and "temperature" in response.text.lower()
+
+
 class ModelGateway:
     def __init__(self, store: RuntimeStore, *, client: httpx.AsyncClient | None = None, timeout: float = 120.0,
                  cli_timeout: float = 300.0) -> None:
@@ -271,6 +286,8 @@ class ModelGateway:
         self._timeout = timeout
         self._cli_timeout = cli_timeout
         self._budget_lock = asyncio.Lock()
+        # (provider id, model) pairs that only accept their default temperature, learned from a 400.
+        self._fixed_temperature: frozenset[tuple[str, str]] = frozenset()
 
     async def aclose(self) -> None:
         if self._owns_client and self._client is not None:
@@ -330,7 +347,19 @@ class ModelGateway:
         provider = self._providers().get(selected.provider_id)
         if provider is None:
             raise ModelGatewayConfigError(f"unknown provider for purpose '{purpose}'")
-        return _Route(provider, selected.model or provider.model)
+        return _Route(provider, selected.model or provider.model, selected.reasoning_effort)
+
+    def is_local(self, purpose: str) -> bool:
+        """True when the purpose's endpoint is on this machine, so private text never leaves it."""
+        try:
+            provider = self._route(purpose).provider
+        except ModelGatewayError:
+            return False
+        if provider.api_type != "openai":
+            return False
+        parsed = urlsplit(provider.base_url)
+        return (parsed.scheme in {"http", "https"} and not parsed.username and not parsed.password
+                and parsed.hostname in {"127.0.0.1", "localhost", "::1"})
 
     def active_model_version(self, purpose: str) -> str:
         return self._route(purpose).version
@@ -385,8 +414,15 @@ class ModelGateway:
         estimated = max(1, (len(json.dumps(safe_body, ensure_ascii=False, default=str)) + 3) // 4)
         reservation = await self._reserve(estimated)
         started = time.perf_counter()
+        key = (provider.id, route.model)
+        if key in self._fixed_temperature:
+            safe_body = _without_temperature(safe_body)
         try:
             response = await self._get_client().post(f"{provider.base_url}{path}", headers=headers, json=safe_body)
+            if "temperature" in safe_body and _rejects_temperature(response):
+                self._fixed_temperature = self._fixed_temperature | {key}
+                safe_body = _without_temperature(safe_body)
+                response = await self._get_client().post(f"{provider.base_url}{path}", headers=headers, json=safe_body)
             if response.is_error:
                 raise ModelGatewayHTTPError(f"provider '{provider.id}' returned HTTP {response.status_code}")
             data = response.json()
@@ -462,7 +498,7 @@ class ModelGateway:
     async def generate_json(self, purpose: str, system: str, payload: Any) -> Any:
         purpose = normalize_purpose(purpose)
         if purpose not in CHAT_PURPOSES:
-            raise ModelGatewayConfigError("generate_json requires the extract or consolidate purpose")
+            raise ModelGatewayConfigError("generate_json requires a chat purpose")
         route = self._route(purpose)
         user = json.dumps(redact_data(payload), ensure_ascii=False, default=str)
         if route.provider.api_type == "cli":
@@ -473,6 +509,7 @@ class ModelGateway:
             "messages": [{"role": "system", "content": redact_text(system)}, {"role": "user", "content": user}],
             "response_format": {"type": "json_object"},
             "temperature": 0,
+            **({"reasoning_effort": route.reasoning_effort} if route.reasoning_effort else {}),
         })
         try:
             content = data["choices"][0]["message"]["content"]

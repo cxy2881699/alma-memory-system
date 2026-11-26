@@ -11,7 +11,7 @@ import functools
 import json
 import re
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
@@ -36,6 +36,7 @@ from .models import (
     Memory,
     MemoryRevision,
     MemoryStatus,
+    NOT_RECALLED_CLAIMS,
     Relation,
     SourceEvent,
     content_hash,
@@ -47,8 +48,14 @@ from .recall import Recaller
 from .repository import GitMemoryRepository
 from .runtime import RuntimeStore
 from .text import strip_memory_context, truncate
+from .understanding import parse as parse_understanding
 
-POLICY_VERSION = "extract-v3"
+POLICY_VERSION = "extract-v4"  # 4: inference, applies_when, domain, categories
+# A turn's time is when its prompt arrived; the recall that answered it is logged a moment later.
+JUST_SHOWN_GRACE = timedelta(seconds=30)
+JUST_SHOWN_LIMIT = 8
+# Category names shown to the extraction model so it reuses them instead of coining near-duplicates.
+KNOWN_CATEGORIES_LIMIT = 40
 MEMORY_TYPES = {"decision", "convention", "preference", "fact", "experience", "event", "todo", "insight"}
 # Agent actions may only survive as a process record, never as a user preference or fact.
 AGENT_ACTION_TYPES = {"event", "experience"}
@@ -260,7 +267,11 @@ class Cognition:
         spaces = list(dict.fromkeys([event.space, "user/shared"]))
         query = f"{event.user_text}\n{event.assistant_text[:2000]}"
         vector = await asyncio.to_thread(self.vector_for_text, query) if self.vector_for_text else None
-        known = {h.memory.id: h.memory for h in self.recaller.search(query, spaces, limit=settings["extract"]["top_k"], vector=vector)}
+        # Earlier observations are shown so a repeated one merges instead of piling up.
+        known = {h.memory.id: h.memory for h in self.recaller.search(query, spaces, limit=settings["extract"]["top_k"], vector=vector,
+                                                                     skip_claims=frozenset({Claim.agent_action}))}
+        shown = self._just_shown(event, spaces, known)
+        known.update(shown)
         previous = self.index.previous_event(event)
         project = self.repository.get_project(event.project_id) if event.project_id else None
         max_chars = settings["extract"]["max_turn_chars"]
@@ -276,10 +287,12 @@ class Cognition:
                 "tools": [{"name": t.get("name"), "summary": truncate(str(t.get("summary", "")), 400)} for t in event.tools[:20]],
             },
             "KNOWN_MEMORIES": [
-                {"id": m.id, "type": m.type, "content": m.content, "conditions": m.conditions, "status": m.status.value}
+                {"id": m.id, "type": m.type, "content": m.content, "conditions": m.conditions, "status": m.status.value,
+                 **({"just_shown": True} if m.id in shown else {})}
                 for m in known.values()
             ],
             "KNOWN_ENTITIES": [{"name": e.name, "type": e.type, "aliases": e.aliases} for e in linked[:30]],
+            "KNOWN_CATEGORIES": self._known_categories(query, spaces),
             "KNOWN_EPISODES": [
                 {"id": e.id, "title": e.title, "goal": e.goal, "status": e.status,
                  "recent_steps": [f"{s.kind}: {s.text}" for s in e.steps[-3:]]}
@@ -292,6 +305,32 @@ class Cognition:
             raise CognitiveError("extraction output must contain a memories list")
         return self.apply_extraction(event, proposals, known, model_version, commit_id,
                                      extra=result if isinstance(result, dict) else None)
+
+    def _just_shown(self, event: SourceEvent, spaces: list[str], known: dict[str, Memory]) -> dict[str, Memory]:
+        """Memories the Agent was given while answering this turn or the one before.
+
+        A correction ("不对，已经换成 MySQL 了") is about what the Agent just said, and that came from these;
+        a search on the correction's own words often misses them, so the old statement would stay current."""
+        if not self.runtime or not event.session_id:
+            return {}
+        until = (event.occurred_at + JUST_SHOWN_GRACE).isoformat()
+        shown: dict[str, Memory] = {}
+        for memory_id in self.runtime.delivered_before(event.agent_id, event.session_id, until):
+            if memory_id in known or not memory_id.startswith("mem_"):
+                continue
+            memory = self.repository.get_memory(memory_id)
+            if memory is not None and memory.status in RECALLABLE and memory.space in spaces:
+                shown[memory.id] = memory
+            if len(shown) >= JUST_SHOWN_LIMIT:
+                break
+        return shown
+
+    def _known_categories(self, text: str, spaces: list[str]) -> list[str]:
+        """Category names in these spaces: the ones this turn mentions first, then the most used."""
+        counts = self.index.categories_in(spaces, [s.value for s in RECALLABLE])
+        low = text.casefold()
+        ranked = sorted(counts, key=lambda name: (name not in low, -counts[name], name))
+        return ranked[:KNOWN_CATEGORIES_LIMIT]
 
     def _open_episodes(self, event: SourceEvent, limit: int = 5) -> list[Episode]:
         """Ongoing episodes this turn may continue: same space, newest first, this session's first."""
@@ -315,6 +354,12 @@ class Cognition:
                 # An Agent operation does not belong in durable user facts/preferences.
                 return None
             return Claim.agent_action
+        if claim == Claim.agent_observation:
+            # An observation of system state comes from the Agent or a tool; what the user says is not one.
+            if (memory_type != "event" or not any(item.role in ("assistant", "tool") for item in evidence)
+                    or USER_SUBJECT.search(content)):
+                return None
+            return Claim.agent_observation
         if not _grounds_user_claim(content, evidence, event):
             return None
         return Claim.user_fact
@@ -362,15 +407,22 @@ class Cognition:
             claim = self._validated_claim(proposal, content, evidence, event, memory_type)
             if claim is None:
                 continue
-            if epistemic == Epistemic.inferred and claim == Claim.agent_action:
+            if epistemic == Epistemic.inferred and claim in NOT_RECALLED_CLAIMS:
                 continue
             target_id = proposal.get("target_id")
             target = changes.current(target_id, known[target_id]) if isinstance(target_id, str) and target_id in known else None
             if op not in ("add", "support", "update", "supersede", "dispute") or (op != "add" and target is None):
                 op = "add"
+            if op in ("supersede", "dispute") and (claim == Claim.agent_action or (
+                    (claim == Claim.agent_observation) != (target.claim == Claim.agent_observation))):
+                # Activity records may be stored, but they never retire or contest a user memory.
+                op = "add"
             if op in ("support", "update"):
                 if claim == Claim.agent_action:
                     # An Agent operation must not confirm or rewrite a durable memory.
+                    continue
+                if (claim == Claim.agent_observation) != (target.claim == Claim.agent_observation):
+                    # Observations only merge with observations: they never confirm or rewrite user memories.
                     continue
                 updated = target.model_copy(deep=True)
                 if event.privacy_mode == "local_only":
@@ -382,6 +434,7 @@ class Cognition:
                     updated.content = content
                     updated.conditions = conditions or updated.conditions
                     updated.confidence = max(updated.confidence, self._confidence(proposal))
+                    updated = updated.model_copy(update=parse_understanding(proposal))
                 if updated.status == MemoryStatus.review:
                     updated.status = MemoryStatus.active
                 changes.put(updated, op)
@@ -397,6 +450,9 @@ class Cognition:
                     updated.sync_remote = False
                 self._merge_evidence(updated, evidence, proposal.get("keywords"))
                 updated.entities = list(dict.fromkeys([*updated.entities, *memory.entities]))
+                # The same statement again: understanding it did not have yet is filled in, never replaced.
+                updated = updated.model_copy(update={k: v for k, v in parse_understanding(proposal).items()
+                                                     if v and not getattr(updated, k)})
                 changes.put(updated, "support")
                 continue
             if op == "supersede":
@@ -588,14 +644,17 @@ class Cognition:
             is_temporary=bool(proposal.get("is_temporary")),
             # When it was said, not when the background worker got to it: timelines and "上周" depend on it.
             created_at=event.occurred_at,
+            **parse_understanding(proposal),
         )
 
     # ================================================================== commit plumbing
     def _commit(self, changes: Changes, *, kind: str, actor: str, event_refs: Iterable[str] = (),
                 commit_id: str | None = None, model_version: str = "", sync_remote: bool = True,
-                reason: str = "") -> tuple[CognitiveCommit, list[MemoryRevision]]:
+                reason: str = "", touch: bool = True) -> tuple[CognitiveCommit, list[MemoryRevision]]:
+        """touch=False keeps each memory's updated_at: annotating an old memory must not make it look recent."""
         with self.repository.transaction():
-            return self._commit_locked(changes, kind, actor, list(event_refs), commit_id, model_version, sync_remote, reason)
+            return self._commit_locked(changes, kind, actor, list(event_refs), commit_id, model_version, sync_remote,
+                                       reason, touch)
 
     def _relocate_memory_storage(self, current: Memory, updated: Memory) -> None:
         """Move current/revision JSON together when repository privacy paths change."""
@@ -619,7 +678,8 @@ class Cognition:
             old_revisions.rmdir()
 
     def _commit_locked(self, changes: Changes, kind: str, actor: str, event_refs: list[str], commit_id: str | None,
-                       model_version: str, sync_remote: bool, reason: str) -> tuple[CognitiveCommit, list[MemoryRevision]]:
+                       model_version: str, sync_remote: bool, reason: str,
+                       touch: bool = True) -> tuple[CognitiveCommit, list[MemoryRevision]]:
         revisions: list[MemoryRevision] = []
         if kind == "consolidate":
             conflicts = []
@@ -650,7 +710,8 @@ class Cognition:
             memory.revision = current.revision + 1 if current else 1
             if current:
                 memory.created_at = current.created_at
-            memory.updated_at = utcnow()
+            if touch or not current:
+                memory.updated_at = utcnow()
             memory.policy_version = POLICY_VERSION
             revision = MemoryRevision(
                 id=stable_id("rev", memory.id, str(memory.revision), content_hash(memory.model_dump(mode="json"))),
@@ -866,6 +927,9 @@ class Cognition:
         recent += self.index.memories_updated_since("", [MemoryStatus.review.value])
         by_space: dict[tuple[str, bool], dict[str, Memory]] = {}
         for memory in recent:
+            if memory.claim in NOT_RECALLED_CLAIMS:
+                # Activity records must not come back into recall as insights.
+                continue
             if not local_model and not memory.sync_remote:
                 continue
             if memory.source_agent == actor and memory.layer == "core" and memory.status != MemoryStatus.review:

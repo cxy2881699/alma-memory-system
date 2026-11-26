@@ -224,3 +224,17 @@ async def test_cli_timeout_kills_process_group_and_reaps_child(tmp_path, monkeyp
             os.kill(pid, 0)
     finally:
         runtime.close()
+
+
+def test_memory_ids_reach_the_model_but_agent_tokens_do_not():
+    from memhub.cognitive import memory_id_for
+    from memhub.runtime import RuntimeStore
+    memory_id = memory_id_for("user/shared", "用户对青霉素过敏")
+    assert redact_text(memory_id) == memory_id  # the model has to name it as a target_id
+    assert redact_data({"KNOWN_MEMORIES": [{"id": memory_id}]}) == {"KNOWN_MEMORIES": [{"id": memory_id}]}
+
+
+def test_issued_agent_tokens_are_redacted(tmp_path):
+    from memhub.runtime import RuntimeStore
+    token = RuntimeStore(tmp_path / "runtime.db").issue_agent_token("claude-code@mac")
+    assert redact_text(f"token is {token}") == f"token is {REDACTED}"

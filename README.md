@@ -263,6 +263,8 @@ mem correct <memory-id> "new text"
 mem forget <memory-id>            # deprecate; history is kept and it can be undone
 mem undo <memory-id>              # revert the last change
 mem forget-event <event-id>       # deprecate a raw turn and what came only from it
+mem cleanup meta                  # list records about the memory system itself ("search found nothing") into a review file
+mem cleanup meta --apply <file>   # deprecate what is left in the reviewed file
 mem projects                      # list projects
 mem status
 mem doctor                        # actionable checks, e.g. "capture seems broken for codex@macmini"
@@ -324,6 +326,9 @@ mem model presets                     # ark, deepseek, qwen, openai, ollama, cla
 mem model use ark --key <key>         # extraction + embeddings in one step
 mem model embedding <provider> <model>
 mem model test embedding
+# Optional: rewrite references and look-backs ("that error last time") before searching; without it recall is unchanged
+mem model route rewrite_expand   ark qwen3-8b-20250429
+mem model route rewrite_classify ark qwen3-0-6b-20250429   # optional pre-filter that skips needless rewrites
 ```
 
 ## Connect your own agent

@@ -5,6 +5,7 @@ Each parser returns {"session", "cwd", "mtime", "turns": [turn...]} where a turn
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -32,7 +33,7 @@ def _ts(value, default: float) -> float:
 
 
 def _lines(path: str) -> Iterator[dict]:
-    with open(path, encoding="utf-8", errors="replace") as f:
+    def decoded_lines(f) -> Iterator[dict]:
         for line in f:
             line = line.strip()
             if not line:
@@ -43,6 +44,17 @@ def _lines(path: str) -> Iterator[dict]:
                 continue
             if isinstance(value, dict):
                 yield value
+
+    if path.endswith(".zst"):
+        import zstandard
+
+        with open(path, "rb") as compressed:
+            with zstandard.ZstdDecompressor().stream_reader(compressed) as reader:
+                with io.TextIOWrapper(reader, encoding="utf-8", errors="replace") as f:
+                    yield from decoded_lines(f)
+        return
+    with open(path, encoding="utf-8", errors="replace") as f:
+        yield from decoded_lines(f)
 
 
 def _turn(tid: str, user: str, ts: float) -> dict:
@@ -113,26 +125,97 @@ def parse_codex(path: str) -> dict | None:
     sid, cwd = None, None
     by_id: dict = {}
     order: list = []
+
+    def ensure_turn(tid: str, timestamp: float) -> dict:
+        if tid not in by_id:
+            by_id[tid] = _turn(tid, "", timestamp)
+            order.append(tid)
+        return by_id[tid]
+
+    def content_text(content, wanted: set[str]) -> str:
+        if not isinstance(content, list):
+            return ""
+        return "\n".join(
+            str(block.get("text") or "")
+            for block in content
+            if isinstance(block, dict) and block.get("type") in wanted and block.get("text")
+        ).strip()
+
+    # Paginated rollouts use item_completed TurnItems. Legacy rollouts use
+    # user_message/agent_message events without a turn_id on each message; the
+    # surrounding task_started/task_complete events provide their boundaries.
+    # Keep raw ResponseItems as a fallback because some rollouts persist message
+    # content there even when the corresponding legacy event is absent.
+    fallback_messages: dict[str, dict[str, list[str]]] = {}
+    active_tid: str | None = None
+    saw_external = False
+
     for o in _lines(path):
         p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
         if o.get("type") == "session_meta" and sid is None:
             src = p.get("source")
             if isinstance(src, dict) and "subagent" in src:
-                return None
+                # Subagent rollouts are implementation detail, not the user's conversation.
+                return {"session": p.get("id") or p.get("session_id") or Path(path).stem,
+                        "cwd": (p.get("cwd") or "").replace("file://", ""), "turns": [], "mtime": mtime,
+                        "skip": "subagent"}
             sid, cwd = p.get("id") or p.get("session_id"), p.get("cwd")
             continue
+        tid = p.get("turn_id")
+        if isinstance(tid, str) and tid.startswith("external-import"):
+            saw_external = True
+
+        if o.get("type") == "response_item":
+            # ResponseItems do not consistently carry a turn ID. Attribute them
+            # to the active task and use them only if event_msg has no message.
+            if active_tid and not active_tid.startswith("external-import"):
+                role = p.get("role")
+                if role == "user":
+                    text = content_text(p.get("content"), {"input_text", "text"})
+                    if text:
+                        fallback_messages.setdefault(active_tid, {}).setdefault("user", []).append(text)
+                elif role == "assistant":
+                    text = content_text(p.get("content"), {"output_text", "text"})
+                    if text:
+                        fallback_messages.setdefault(active_tid, {}).setdefault("assistant", []).append(text)
+            continue
+
         if o.get("type") != "event_msg":
             continue
         tid = p.get("turn_id")
+        kind = p.get("type")
+
+        if kind in ("task_started", "turn_started"):
+            active_tid = str(tid) if tid else None
+            if active_tid and not active_tid.startswith("external-import"):
+                ensure_turn(active_tid, _ts(p.get("started_at") or o.get("timestamp"), mtime))
+            continue
+
+        if kind in ("user_message", "agent_message"):
+            # Legacy message events omit turn_id; associate them with the latest
+            # task_started boundary. Use a direct ID if a producer supplies one.
+            message_tid = str(tid) if tid else active_tid
+            if not message_tid or message_tid.startswith("external-import"):
+                continue
+            turn = ensure_turn(message_tid, _ts(o.get("timestamp"), mtime))
+            message = p.get("message")
+            if not isinstance(message, str):
+                message = ""
+            if kind == "user_message":
+                text = strip_memory_context(message.strip())
+                if text:
+                    turn["user"] = (turn["user"] + "\n" + text).strip()
+            elif message.strip():
+                phase = str(p.get("phase") or "").lower()
+                target = turn["final"] if phase in {"final", "final_answer"} else turn["assistant"]
+                target.append(message.strip())
+            continue
+
         if not tid or str(tid).startswith("external-import"):
             continue
-        kind = p.get("type")
         if kind == "item_completed":
             it = p.get("item") or {}
-            if tid not in by_id:
-                by_id[tid] = _turn(tid, "", _ts(p.get("completed_at_ms") or o.get("timestamp"), mtime))
-                order.append(tid)
-            t = by_id[tid]
+            t = ensure_turn(str(tid), _ts(p.get("completed_at_ms") or o.get("timestamp"), mtime))
             texts = [c.get("text", "") for c in (it.get("content") or []) if isinstance(c, dict)]
             if it.get("type") == "UserMessage":
                 t["user"] = (t["user"] + "\n" + "\n".join(texts)).strip()
@@ -140,10 +223,24 @@ def parse_codex(path: str) -> dict | None:
                 (t["final"] if it.get("phase") == "final_answer" else t["assistant"]).append("\n".join(texts))
             elif tool := _codex_tool(it):
                 t["tools"].append(tool)
-        elif kind in ("task_complete", "turn_aborted") and tid in by_id:
+        elif kind in ("task_complete", "turn_complete", "turn_aborted") and tid in by_id:
             by_id[tid]["complete"] = True
-            if kind == "task_complete" and p.get("last_agent_message") and not by_id[tid]["final"]:
+            if kind in ("task_complete", "turn_complete") and p.get("last_agent_message") and not by_id[tid]["final"]:
                 by_id[tid]["final"].append(p["last_agent_message"])
+            if active_tid == str(tid):
+                active_tid = None
+
+    # Fill only missing event messages from raw ResponseItems. This keeps
+    # paginated and legacy event_msg records canonical and prevents duplicates.
+    for tid, roles in fallback_messages.items():
+        turn = by_id.get(tid)
+        if turn is None:
+            continue
+        if not turn["user"] and roles.get("user"):
+            turn["user"] = "\n".join(roles["user"])
+        if not turn["assistant"] and not turn["final"] and roles.get("assistant"):
+            turn["assistant"].extend(roles["assistant"])
+
     turns = []
     for tid in order:
         t = by_id[tid]
@@ -151,6 +248,11 @@ def parse_codex(path: str) -> dict | None:
         if t["user"]:
             turns.append(t)
     if not turns:
+        if saw_external:
+            # Codex Desktop imports conversations from other harnesses; capturing them here
+            # would duplicate what the original harness already recorded.
+            return {"session": sid or Path(path).stem, "cwd": (cwd or "").replace("file://", ""),
+                    "turns": [], "mtime": mtime, "skip": "external_import"}
         return None
     return {"session": sid or Path(path).name, "cwd": (cwd or "").replace("file://", ""), "turns": turns, "mtime": mtime}
 
@@ -235,7 +337,8 @@ def transcript_globs(kind: str, os_home: Path, codex_home: str | None = None) ->
         return [str(os_home / ".claude/projects/*/*.jsonl")]
     if kind == "codex":
         base = Path(codex_home or os.environ.get("CODEX_HOME") or os_home / ".codex")
-        return [str(base / "sessions/**/rollout-*.jsonl")]
+        return [str(base / "sessions/**/rollout-*.jsonl"),
+                str(base / "sessions/**/rollout-*.jsonl.zst")]
     if kind == "cursor":
         return [str(os_home / ".cursor/projects/*/agent-transcripts/*/*.jsonl"),
                 str(os_home / ".cursor/projects/*/agent-transcripts/*.jsonl")]

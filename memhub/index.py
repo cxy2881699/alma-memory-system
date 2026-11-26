@@ -9,16 +9,38 @@ from pathlib import Path
 from typing import Any
 
 from .entities import normalize
-from .models import Entity, EntityRelation, Episode, Memory, SourceEvent, iso_now
+from .models import RECALLABLE, Entity, EntityRelation, Episode, Memory, SourceEvent, iso_now
 from .repository import GitMemoryRepository
-from .text import fts_query, terms
+from .text import add_words, fts_query, terms
 
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "7"  # 7: categories and their taxonomy
+# How far up the category tree a name may lead: 阿莫西林 → 青霉素类 → 抗生素 → 药物.
+MAX_TAXONOMY_HOPS = 3
+
+
+def category_names(memory: Memory) -> list[str]:
+    return [*memory.categories, *memory.category_members]
+
+
+def taxonomy_rows(memory: Memory) -> list[tuple[str, str]]:
+    """IS_A edges this memory vouches for; a retired memory vouches for none."""
+    return memory.taxonomy_edges() if memory.status in RECALLABLE else []
+
+
+def closest_categories(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """One row per memory, the one fewest steps away and then most specific; closest memories first."""
+    best: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        current = best.get(row["memory"].id)
+        if current is None or (row["hops"], row["rank"]) < (current["hops"], current["rank"]):
+            best[row["memory"].id] = row
+    ranked = sorted(best.values(), key=lambda r: (r["hops"], r["rank"], -r["memory"].updated_at.timestamp()))
+    return ranked[:limit]
 
 
 def _marks(values: Iterable[Any]) -> str:
@@ -34,6 +56,16 @@ def processed_keys(repository: GitMemoryRepository) -> set[str]:
             except (OSError, ValueError):
                 continue
     return keys
+
+
+def _latest_turns(events, limit: int) -> list[SourceEvent]:
+    """One revision per turn (the first seen is the newest), at most `limit` turns."""
+    out: dict[int, SourceEvent] = {}
+    for event in events:
+        out.setdefault(event.turn_index, event)
+        if len(out) >= limit:
+            break
+    return list(out.values())
 
 
 def usable_previous(event: SourceEvent, candidates: Iterable[SourceEvent]) -> SourceEvent | None:
@@ -98,6 +130,15 @@ class LocalIndex:
             """CREATE TABLE IF NOT EXISTS about(
                  memory_id TEXT NOT NULL, entity_id TEXT NOT NULL, PRIMARY KEY(memory_id,entity_id))""",
             "CREATE INDEX IF NOT EXISTS about_entity ON about(entity_id)",
+            # rank 0 is the memory's most specific category.
+            """CREATE TABLE IF NOT EXISTS memory_categories(
+                 memory_id TEXT NOT NULL, name TEXT NOT NULL, rank INTEGER NOT NULL, PRIMARY KEY(memory_id,name))""",
+            "CREATE INDEX IF NOT EXISTS memory_categories_name ON memory_categories(name)",
+            # narrower IS_A broader, as stated by one recallable memory in one space.
+            """CREATE TABLE IF NOT EXISTS taxonomy(
+                 memory_id TEXT NOT NULL, space TEXT NOT NULL, narrower TEXT NOT NULL, broader TEXT NOT NULL,
+                 PRIMARY KEY(memory_id,narrower,broader))""",
+            "CREATE INDEX IF NOT EXISTS taxonomy_narrower ON taxonomy(narrower)",
             "CREATE TABLE IF NOT EXISTS episodes(id TEXT PRIMARY KEY, space TEXT NOT NULL, json TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS entity_relations(id TEXT PRIMARY KEY, space TEXT NOT NULL, json TEXT NOT NULL)",
             """CREATE TABLE IF NOT EXISTS events(
@@ -117,7 +158,7 @@ class LocalIndex:
             self.fts = False
 
     def _drop_schema(self) -> None:
-        for table in ("memory_fts", "event_fts", "relations", "about", "entities", "episodes", "entity_relations", "events",
+        for table in ("memory_fts", "event_fts", "relations", "about", "memory_categories", "taxonomy", "entities", "episodes", "entity_relations", "events",
                       "memories", "metadata"):
             self.db.execute(f"DROP TABLE IF EXISTS {table}")
 
@@ -154,9 +195,13 @@ class LocalIndex:
             self._set_metadata("index_generation", generation)
             self._set_metadata("created_at", iso_now())
             self._set_metadata("repository_head", repository.head())
+            entities = repository.list_entities()
+            # Names first: events and memories are tokenised with them already in the dictionary.
+            add_words(name for entity in entities for name in entity.names())
+            add_words(name for memory in memories for name in category_names(memory))
             for event in events:
                 self._upsert_event(event, processed=event.key in processed, deprecated=event.event_id in deprecated)
-            for entity in repository.list_entities():
+            for entity in entities:
                 self._upsert_entity(entity)
             for memory in memories:
                 self._upsert_memory(memory)
@@ -206,6 +251,7 @@ class LocalIndex:
 
     # ------------------------------------------------------------------ entities
     def _upsert_entity(self, entity: Entity) -> None:
+        add_words(entity.names())
         self.db.execute(
             "INSERT INTO entities(id,space,type,names,json) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
             "space=excluded.space,type=excluded.type,names=excluded.names,json=excluded.json",
@@ -261,6 +307,13 @@ class LocalIndex:
         self.db.executemany("INSERT OR IGNORE INTO relations(source_id,target_id,type) VALUES(?,?,?)", rows)
         self.db.execute("DELETE FROM about WHERE memory_id=?", (memory.id,))
         self.db.executemany("INSERT OR IGNORE INTO about(memory_id,entity_id) VALUES(?,?)", [(memory.id, e) for e in memory.entities])
+        add_words(category_names(memory))
+        self.db.execute("DELETE FROM memory_categories WHERE memory_id=?", (memory.id,))
+        self.db.executemany("INSERT OR IGNORE INTO memory_categories(memory_id,name,rank) VALUES(?,?,?)",
+                            [(memory.id, name, rank) for rank, name in enumerate(memory.categories)])
+        self.db.execute("DELETE FROM taxonomy WHERE memory_id=?", (memory.id,))
+        self.db.executemany("INSERT OR IGNORE INTO taxonomy(memory_id,space,narrower,broader) VALUES(?,?,?,?)",
+                            [(memory.id, memory.space, a, b) for a, b in taxonomy_rows(memory)])
 
     def upsert_memory(self, memory: Memory) -> None:
         with self._lock, self.db:
@@ -292,6 +345,97 @@ class LocalIndex:
             if row_terms & wanted:
                 result.append({"memory": Memory.model_validate_json(row["json"]), "terms": row_terms})
         return result[:limit]
+
+    # ------------------------------------------------------------------ categories
+    def categories_in(self, spaces: list[str], statuses: list[str]) -> dict[str, int]:
+        """Category name -> how many of the visible memories are in it."""
+        if not spaces or not statuses:
+            return {}
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT c.name, COUNT(*) n FROM memory_categories c JOIN memories m ON m.id=c.memory_id "
+                f"WHERE m.space IN ({_marks(spaces)}) AND m.status IN ({_marks(statuses)}) GROUP BY c.name",
+                [*spaces, *statuses]).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def taxonomy_names(self, spaces: list[str]) -> set[str]:
+        """Every name on either side of an IS_A edge in these spaces: members (阿莫西林) and the categories above them."""
+        if not spaces:
+            return set()
+        with self._lock:
+            rows = self.db.execute(f"SELECT narrower, broader FROM taxonomy WHERE space IN ({_marks(spaces)})", spaces).fetchall()
+        return {name for row in rows for name in row}
+
+    def broader(self, names: list[str], spaces: list[str]) -> dict[str, int]:
+        """The names and every category above them, with the fewest IS_A steps to reach each."""
+        reached = {n: 0 for n in names}
+        frontier = list(reached)
+        with self._lock:
+            for hops in range(1, MAX_TAXONOMY_HOPS + 1):
+                if not frontier or not spaces:
+                    break
+                rows = self.db.execute(
+                    f"SELECT DISTINCT broader FROM taxonomy WHERE narrower IN ({_marks(frontier)}) "
+                    f"AND space IN ({_marks(spaces)})", [*frontier, *spaces]).fetchall()
+                frontier = [r[0] for r in rows if r[0] not in reached]
+                reached.update({name: hops for name in frontier})
+        return reached
+
+    def memories_in_categories(self, names: list[str], spaces: list[str], statuses: list[str],
+                               limit: int = 50) -> list[dict[str, Any]]:
+        """Memories in the named categories or any category above them, closest first.
+
+        "阿莫西林" reaches a memory filed under 青霉素类 when some memory said 阿莫西林 IS_A 青霉素类."""
+        if not names or not spaces or not statuses:
+            return []
+        reached = self.broader(list(dict.fromkeys(normalize(n) for n in names)), spaces)
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT m.json, c.name, c.rank FROM memory_categories c JOIN memories m ON m.id=c.memory_id "
+                f"WHERE c.name IN ({_marks(reached)}) AND m.space IN ({_marks(spaces)}) "
+                f"AND m.status IN ({_marks(statuses)})", [*reached, *spaces, *statuses]).fetchall()
+        return closest_categories(
+            [{"memory": Memory.model_validate_json(r["json"]), "category": r["name"], "rank": r["rank"],
+              "hops": reached[r["name"]]} for r in rows], limit)
+
+    def entity_counts(self, statuses: list[str]) -> tuple[int, dict[str, int]]:
+        """(memories with one of the statuses, how many of them each entity is about)."""
+        if not statuses:
+            return 0, {}
+        with self._lock:
+            total = self.db.execute(f"SELECT COUNT(*) FROM memories WHERE status IN ({_marks(statuses)})", statuses).fetchone()[0]
+            rows = self.db.execute(
+                f"SELECT a.entity_id, COUNT(*) n FROM about a JOIN memories m ON m.id=a.memory_id "
+                f"WHERE m.status IN ({_marks(statuses)}) GROUP BY a.entity_id", statuses).fetchall()
+        return total, {r[0]: r[1] for r in rows}
+
+    def term_fingerprint(self) -> tuple:
+        """Changes whenever a memory or a turn is written, so cached word rarity knows to recount."""
+        with self._lock:
+            row = self.db.execute("SELECT (SELECT COUNT(*) FROM memories), (SELECT MAX(updated_at) FROM memories), "
+                                  "(SELECT COUNT(*) FROM events WHERE deprecated=0), (SELECT COUNT(*) FROM events)").fetchone()
+        return (self.generation, *row)
+
+    def term_documents(self, statuses: list[str], known: dict[str, set[str]] | None = None
+                       ) -> tuple[list[set[str]], dict[str, set[str]]]:
+        """(memory term sets, user-turn term sets by event key): the corpus for word rarity.
+
+        Only the latest revision of each turn counts. Turns already in `known` are reused, so a new
+        turn costs one tokenisation instead of re-reading every turn's JSON."""
+        if not statuses:
+            return [], {}
+        known = known or {}
+        with self._lock:
+            memories = self.db.execute(f"SELECT terms FROM memories WHERE status IN ({_marks(statuses)})", statuses).fetchall()
+            keys = [r["key"] for r in self.db.execute(
+                "SELECT key FROM events e WHERE deprecated=0 AND revision="
+                "(SELECT MAX(revision) FROM events WHERE event_id=e.event_id)")]
+            missing = [k for k in keys if k not in known]
+            rows = self.db.execute(f"SELECT key, json FROM events WHERE key IN ({_marks(missing)})", missing).fetchall() \
+                if missing else []
+        fresh = {r["key"]: set(terms(SourceEvent.model_validate_json(r["json"]).user_text)) for r in rows}
+        turns = {k: known[k] if k in known else fresh.get(k, set()) for k in keys}
+        return [set(json.loads(r["terms"])) for r in memories], {k: t for k, t in turns.items() if t}
 
     def recallable_memories(self, spaces: list[str] | None, statuses: list[str]) -> list[Memory]:
         """Memories in the given spaces (all spaces when None) with one of the statuses."""
@@ -393,6 +537,18 @@ class LocalIndex:
                 (event.agent_id, event.session_id, event.turn_index, event.space),
             ).fetchall()
         return usable_previous(event, (SourceEvent.model_validate_json(r["json"]) for r in rows))
+
+    def recent_session_events(self, agent_id: str, session_id: str, spaces: list[str], limit: int = 2) -> list[SourceEvent]:
+        """The session's latest captured turns the caller may read, newest first."""
+        if not session_id or not spaces:
+            return []
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT json FROM events WHERE agent_id=? AND session_id=? AND space IN ({_marks(spaces)}) AND deprecated=0 "
+                "ORDER BY turn_index DESC, revision DESC LIMIT ?",
+                (agent_id, session_id, *spaces, limit * 3),
+            ).fetchall()
+        return _latest_turns((SourceEvent.model_validate_json(r["json"]) for r in rows), limit)
 
     def event_candidates(self, query_terms: list[str], spaces: list[str], unprocessed_only: bool, limit: int = 50) -> list[dict[str, Any]]:
         if not spaces or not query_terms:

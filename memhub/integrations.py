@@ -18,9 +18,9 @@ from typing import Any
 
 MARK = "memhub.hook"
 PLUGIN_SOURCE = Path(__file__).parent / "plugins"
-SUPPORTED = ("claude", "codex", "cursor", "openclaw", "dsh")
-DISPLAY = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "openclaw": "OpenClaw（小龙虾）", "dsh": "DeepSeek Harness"}
-DEFAULT_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor", "openclaw": "openclaw", "dsh": "dsh"}
+SUPPORTED = ("claude", "codex", "cursor", "openclaw", "dsh", "pi")
+DISPLAY = {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "openclaw": "OpenClaw（小龙虾）", "dsh": "DeepSeek Harness", "pi": "Pi coding agent"}
+DEFAULT_NAMES = {"claude": "claude-code", "codex": "codex", "cursor": "cursor", "openclaw": "openclaw", "dsh": "dsh", "pi": "pi"}
 
 
 def hook_command(event: str, agent: str, hub_home: Path) -> str:
@@ -166,6 +166,8 @@ def configure(harness: str, agent_name: str, hub_home: Path, os_home: Path, remo
         changed += _configure_openclaw(hub_home, os_home, backup, remove, notes)
     elif harness == "dsh":
         changed += _configure_dsh(agent_name, hub_home, backup, remove, notes)
+    elif harness == "pi":
+        changed += _configure_pi(agent_name, hub_home, os_home, backup, remove, notes)
     else:
         raise ValueError(f"不支持自动接入 {harness}；可以按 docs/HOOK_PROTOCOL.md 自己接入。")
     return {"harness": harness, "agent": agent_name, "changed": changed, "backup": str(backup.dir), "notes": notes}
@@ -236,6 +238,34 @@ def _configure_dsh(agent_name: str, hub_home: Path, backup: Backup, remove: bool
     return [str(hooks_path), str(plugin)]
 
 
+def _configure_pi(agent_name: str, hub_home: Path, os_home: Path, backup: Backup, remove: bool, notes: list[str]) -> list[str]:
+    plugin_src = PLUGIN_SOURCE / "pi"
+    plugin_dst = hub_home / "plugins/pi"
+    # Pi global extensions directory: ~/.pi/agent/extensions/alma-memory/
+    pi_ext_dir = os_home / ".pi" / "agent" / "extensions" / "alma-memory"
+    changed = []
+    if remove:
+        shutil.rmtree(plugin_dst, ignore_errors=True)
+        shutil.rmtree(pi_ext_dir, ignore_errors=True)
+        notes.append("Pi extension 已卸载。")
+        return [str(plugin_dst), str(pi_ext_dir)]
+    # Copy plugin source to hub home (keeps a managed copy under agent-memory)
+    if plugin_dst.exists():
+        shutil.rmtree(plugin_dst)
+    shutil.copytree(plugin_src, plugin_dst)
+    changed.append(str(plugin_dst))
+    # Install into Pi's global extensions directory so it activates for every session
+    if pi_ext_dir.exists():
+        shutil.rmtree(pi_ext_dir)
+    shutil.copytree(plugin_src, pi_ext_dir)
+    changed.append(str(pi_ext_dir))
+    notes.append(
+        "Pi extension 已安装到全局扩展目录。重启 Pi 后生效；\n"
+        f"或在当前会话临时加载：pi --extension '{plugin_dst}'"
+    )
+    return changed
+
+
 def detect(os_home: Path) -> list[str]:
     """Harnesses that look installed on this machine."""
     found = []
@@ -249,4 +279,6 @@ def detect(os_home: Path) -> list[str]:
         found.append("openclaw")
     if (os_home / ".dsh").is_dir() or shutil.which("dsh"):
         found.append("dsh")
+    if (os_home / ".pi").is_dir() or shutil.which("pi"):
+        found.append("pi")
     return found

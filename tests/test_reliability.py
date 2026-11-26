@@ -51,6 +51,24 @@ def test_spooled_capture_is_replayed_when_hub_comes_back(hub, two_agents, projec
     assert len(hub.repository.list_events()) == 1
 
 
+def test_unparseable_transcript_falls_back_to_hook_text(hub, two_agents, project_dir, tmp_path):
+    _, codex = two_agents
+    transcript = tmp_path / "unknown-format.jsonl"
+    transcript.write_text("\n".join(json.dumps(x) for x in [
+        {"type": "session_meta", "payload": {"id": "codex-s1", "cwd": project_dir}},
+        {"type": "brand_new_event", "payload": {"text": "未来版本的新格式"}},
+    ]) + "\n", encoding="utf-8")
+    # Without a remembered prompt there is nothing to pair the final answer with.
+    assert hub.capture_transcript(codex, str(transcript), "codex-s1", project_dir, "最终回答")["accepted"] == 0
+    hub.hook_recall(codex, "codex-s1", "这个问题怎么解决", project_dir)
+    result = hub.capture_transcript(codex, str(transcript), "codex-s1", project_dir, "最终回答")
+    assert result["accepted"] == 1 and result["reason"] == "text_fallback"
+    events = hub.repository.list_events()
+    assert events[0].user_text == "这个问题怎么解决" and events[0].assistant_text == "最终回答"
+    # The same Stop hook firing again must not duplicate the turn.
+    assert hub.capture_transcript(codex, str(transcript), "codex-s1", project_dir, "最终回答")["accepted"] == 0
+
+
 def test_cursor_recall_is_prepared_then_delivered_on_tool_use(hub):
     cursor = hub.register_agent("cursor", "cursor")["agent_id"]
     hub.remember(cursor, "UI 组件库使用 shadcn/ui", scope="user")

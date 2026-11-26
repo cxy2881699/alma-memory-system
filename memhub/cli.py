@@ -17,6 +17,8 @@ from typing import Any
 
 from . import service
 from .admin import rotate_local, token_path
+from .backfill import pending as understanding_pending, understand_existing
+from .cleanup import apply_meta, scan_meta
 from .defaults import DEFAULTS, HUB_PORT
 from .hub import MemoryHub, slug
 from .integrations import DEFAULT_NAMES, DISPLAY, SUPPORTED, configure, detect
@@ -340,6 +342,9 @@ def main(argv: list[str] | None = None) -> int:
 
     for name in ("process", "consolidate", "sync", "pull", "push"):
         sub.add_parser(name)
+    understand = sub.add_parser("understand", help="给写入时还没做理解的已有记忆补上推理、场景、领域和类别（会调用抽取模型）")
+    understand.add_argument("--limit", type=int, default=0, help="最多处理多少条，0 为全部")
+    understand.add_argument("--dry-run", action="store_true", help="只统计待处理的条数，不调用模型")
     rebuild = sub.add_parser("rebuild", help="从 Git 仓库重建 Neo4j；--vectors 只重新载入向量")
     rebuild.add_argument("--vectors", action="store_true")
     db = sub.add_parser("db", help="本机 Neo4j（图 + 向量 + 全文）：install / start / stop / status / connect")
@@ -370,8 +375,14 @@ def main(argv: list[str] | None = None) -> int:
     custom.add_argument("--key", default="")
     custom.add_argument("--model", required=True)
     custom.add_argument("--name", default="custom")
-    test = model_sub.add_parser("test", help="测试 extract / consolidate / embedding")
+    test = model_sub.add_parser("test", help="测试 extract / consolidate / rewrite_classify / rewrite_expand / embedding")
     test.add_argument("purpose", nargs="?", default="extract")
+    route = model_sub.add_parser("route", help="给某个用途指定已配置提供方的模型，例如 mem model route rewrite_expand ark qwen3-8b-20250429")
+    route.add_argument("purpose")
+    route.add_argument("provider")
+    route.add_argument("model")
+    route.add_argument("--reasoning-effort", default="", choices=["", "minimal", "low", "medium", "high"],
+                       help="模型支持时的思考程度；minimal 为不思考，query 改写建议用 minimal")
     embedding = model_sub.add_parser("embedding", help="设置向量模型，例如 mem model embedding ark doubao-embedding-vision-251215")
     embedding.add_argument("provider")
     embedding.add_argument("model")
@@ -382,6 +393,9 @@ def main(argv: list[str] | None = None) -> int:
     config.add_argument("action", choices=["show", "set", "reset"])
     config.add_argument("key", nargs="?", default="")
     config.add_argument("value", nargs="?", default="")
+    cleanup = sub.add_parser("cleanup", help="清理：meta 列出关于记忆系统自身的记录，确认后用 --apply 弃用")
+    cleanup.add_argument("target", choices=["meta"])
+    cleanup.add_argument("--apply", default="", metavar="FILE", help="弃用确认过的清理文件里列出的记忆")
     uninstall = sub.add_parser("uninstall", help="移除所有已接入 Agent 的钩子；记忆数据保留")
     uninstall.add_argument("--yes", action="store_true")
 
@@ -560,6 +574,11 @@ def run_command(hub: MemoryHub, args) -> int:
         emit({"processed": asyncio.run(hub.process_pending(100))}, args.json)
     elif command == "consolidate":
         emit(asyncio.run(hub.consolidate()), args.json)
+    elif command == "understand":
+        if args.dry_run:
+            emit({"pending": len(understanding_pending(hub))}, args.json)
+        else:
+            emit(asyncio.run(understand_existing(hub, args.limit or None)), args.json)
     elif command in ("sync", "pull", "push"):
         emit(getattr(hub, command)(), args.json)
     elif command == "rebuild":
@@ -568,6 +587,8 @@ def run_command(hub: MemoryHub, args) -> int:
         emit(hub.db_status(), args.json)
     elif command == "backup":
         emit(hub.backup(args.destination), args.json)
+    elif command == "cleanup":
+        emit(apply_meta(hub, args.apply) if args.apply else scan_meta(hub), args.json)
     elif command == "model":
         if args.model_command == "status":
             emit(hub.model_status(), args.json)
@@ -582,6 +603,8 @@ def run_command(hub: MemoryHub, args) -> int:
                 {"extract": {"provider_id": args.name, "model": ""}, "consolidate": {"provider_id": args.name, "model": ""}}), args.json)
         elif args.model_command == "embedding":
             emit(hub.use_embedding(args.provider, args.model), args.json)
+        elif args.model_command == "route":
+            emit(hub.route_model(args.purpose, args.provider, args.model, args.reasoning_effort), args.json)
         elif args.purpose == "embedding":
             emit(hub.test_embedding(), args.json)
         else:

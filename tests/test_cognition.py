@@ -190,3 +190,106 @@ async def test_user_fact_claim_defaults_and_backward_compatibility(hub, two_agen
     from memhub.models import Memory
 
     assert Memory.model_validate(raw).claim == Claim.user_fact
+
+
+def observe(content: str, role: str, quote: str, epistemic: str = "observed", **extra) -> dict:
+    return {"op": "add", "type": "event", "scope": "user", "content": content, "claim": "agent_observation",
+            "epistemic": epistemic, "conditions": "仅推断" if epistemic == "inferred" else "",
+            "evidence": [{"role": role, "quote": quote}], **extra}
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_is_stored_only_when_grounded_in_agent_or_tool(hub, two_agents):
+    a, _ = two_agents
+    use_fake_gateway(hub, [{"memories": [
+        observe("Agent 检索 Parfit 无命中", "assistant", "记忆库里没有 Parfit"),
+        observe("Agent 记录用户说记忆库没结果", "user", "记忆库没结果"),
+        observe("Agent 推断检索系统坏了", "assistant", "记忆库里没有 Parfit", epistemic="inferred"),
+    ]}])
+    turn(hub, a, "记忆库没结果吗", "记忆库里没有 Parfit 相关内容")
+    await hub.process_pending()
+    memories = {m.content: m for m in hub.repository.list_memories()}
+    assert set(memories) == {"Agent 检索 Parfit 无命中"}
+    assert memories["Agent 检索 Parfit 无命中"].claim == Claim.agent_observation
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_cannot_support_a_user_memory(hub, two_agents):
+    a, _ = two_agents
+    use_fake_gateway(hub, [{"memories": [add("用户偏好 pnpm", "我用 pnpm", type="preference", scope="user")]}])
+    turn(hub, a, "我用 pnpm", index=0)
+    await hub.process_pending()
+    target = hub.repository.list_memories()[0]
+    use_fake_gateway(hub, [{"memories": [{**observe("Agent 看到 pnpm 已安装", "assistant", "pnpm 9.1.0 已安装"),
+                                          "op": "update", "target_id": target.id}]}])
+    turn(hub, a, "看下 pnpm 版本", "pnpm 9.1.0 已安装", index=1)
+    await hub.process_pending()
+    assert hub.repository.get_memory(target.id).content == "用户偏好 pnpm"
+
+
+def test_extraction_lookup_sees_observations_but_recall_does_not(hub, two_agents):
+    from memhub.models import Claim as C
+
+    a, _ = two_agents
+    hub.remember(a, "Agent 检索 Parfit 无命中", scope="user", memory_type="event")
+    memory = hub.repository.list_memories()[0].model_copy(update={"claim": C.agent_observation})
+    hub.cognition._commit(_changes(hub, memory), kind="explicit", actor=a)
+    assert not hub.recaller.search("Parfit 检索", ["user/shared"])
+    assert hub.recaller.search("Parfit 检索", ["user/shared"], skip_claims=frozenset({C.agent_action}))
+    assert not hub.recall(a, "Parfit 检索")["items"]
+    assert "Parfit" not in hub.hook_recall(a, "s", "Parfit 检索")["context"]
+
+
+def _changes(hub, memory):
+    from memhub.cognitive import Changes
+
+    changes = Changes(hub.repository)
+    changes.put(memory, "update")
+    return changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["supersede", "dispute"])
+async def test_agent_records_never_retire_a_user_memory(hub, two_agents, op):
+    a, _ = two_agents
+    use_fake_gateway(hub, [{"memories": [add("用户偏好 pnpm", "我用 pnpm", type="preference", scope="user")]}])
+    turn(hub, a, "我用 pnpm", index=0)
+    await hub.process_pending()
+    target = hub.repository.list_memories()[0]
+    use_fake_gateway(hub, [{"memories": [
+        {**observe("Agent 看到 npm 已安装", "assistant", "npm 10 已安装"), "op": op, "target_id": target.id},
+        {"op": op, "target_id": target.id, "type": "event", "scope": "user", "content": "Agent 安装了 npm",
+         "claim": "agent_action", "epistemic": "observed", "evidence": [{"role": "assistant", "quote": "npm 10 已安装"}]},
+    ]}])
+    turn(hub, a, "pnpm 偏好改一下，装个 npm", "npm 10 已安装，pnpm 偏好未改", index=1)
+    await hub.process_pending()
+    assert hub.repository.get_memory(target.id).status == MemoryStatus.active
+    assert {m.content for m in hub.repository.list_memories()} >= {"Agent 看到 npm 已安装", "Agent 安装了 npm"}
+
+
+@pytest.mark.asyncio
+async def test_agent_observation_must_be_an_event(hub, two_agents):
+    a, _ = two_agents
+    use_fake_gateway(hub, [{"memories": [{**observe("Agent 偏好检索 Parfit", "assistant", "记忆库里没有 Parfit"),
+                                          "type": "preference"}]}])
+    turn(hub, a, "查一下", "记忆库里没有 Parfit 相关内容")
+    await hub.process_pending()
+    assert hub.repository.list_memories() == []
+
+
+@pytest.mark.asyncio
+async def test_a_correction_sees_the_memory_the_agent_was_just_given(hub, two_agents, project_dir):
+    """"不对，换了" shares no words with the memory it corrects; the delivery log still names it."""
+    a, _ = two_agents
+    use_fake_gateway(hub, [{"memories": [add("生产数据库是 PostgreSQL 16", "数据库用 PostgreSQL 16")]}])
+    turn(hub, a, "数据库用 PostgreSQL 16", cwd=project_dir, session="s9", index=0)
+    await hub.process_pending()
+    old = hub.repository.list_memories()[0]
+    hub.runtime.log_delivery(a, "s9", "我们的库是什么", [old.id], "recall-v2")
+    hub.runtime.log_delivery(a, "other-session", "无关", ["mem_elsewhere"], "recall-v2")
+
+    fake = use_fake_gateway(hub, [{"memories": []}])
+    turn(hub, a, "不对，上个月就换了", cwd=project_dir, session="s9", index=1)
+    await hub.process_pending()
+    known = fake.calls[0][1]["KNOWN_MEMORIES"]
+    assert [(m["id"], m.get("just_shown")) for m in known] == [(old.id, True)]

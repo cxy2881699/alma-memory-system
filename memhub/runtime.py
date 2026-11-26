@@ -84,6 +84,22 @@ class RuntimeStore:
               path TEXT PRIMARY KEY, agent_id TEXT NOT NULL, sent INTEGER NOT NULL,
               mtime REAL NOT NULL, skip INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS session_prompts(
+              key TEXT PRIMARY KEY, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+              prompt TEXT NOT NULL, cwd TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS recall_events(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, memory_id TEXT NOT NULL,
+              session_id TEXT NOT NULL, agent_id TEXT NOT NULL, day TEXT NOT NULL, at REAL NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS recall_events_unique
+              ON recall_events(memory_id, session_id, day);
+            CREATE INDEX IF NOT EXISTS recall_events_at ON recall_events(at);
+            CREATE TABLE IF NOT EXISTS session_prompt_history(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL, session_id TEXT NOT NULL,
+              prompt TEXT NOT NULL, cwd TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS sph_session ON session_prompt_history(agent_id, session_id, id DESC);
             """
         )
         self.db.execute("BEGIN IMMEDIATE")
@@ -95,6 +111,46 @@ class RuntimeStore:
             self.path.chmod(0o600)
         except OSError:
             pass
+        try:
+            self._backfill_recall_events()
+        except Exception:
+            # Recall history is nice-to-have; never keep the Hub from starting.
+            pass
+
+    def _backfill_recall_events(self) -> None:
+        """Seed per-memory recall history from deliveries that still exist.
+
+        Deliveries are pruned after 30 days, so this runs once and then the dedicated
+        recall_events table keeps counting; the graph can then offer 90-day and all-time
+        windows without depending on the short-lived delivery log.
+        """
+        if self.get_config("recall_events_backfilled"):
+            return
+        rows = self.db.execute(
+            "SELECT agent_id,session_id,memory_ids,created_at FROM deliveries "
+            "WHERE strategy_version LIKE 'recall-v2%'"
+        ).fetchall()
+        inserts = []
+        for row in rows:
+            try:
+                memory_ids = json.loads(row["memory_ids"] or "[]")
+            except ValueError:
+                continue
+            created = str(row["created_at"] or "")
+            try:
+                at = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                at = time.time()
+            day = created[:10] or datetime.fromtimestamp(at, tz=timezone.utc).strftime("%Y-%m-%d")
+            inserts.extend((str(m), row["session_id"], row["agent_id"], day, at)
+                           for m in memory_ids if isinstance(m, str))
+        if inserts:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO recall_events(memory_id,session_id,agent_id,day,at) VALUES(?,?,?,?,?)",
+                inserts,
+            )
+            self.db.commit()
+        self.set_config("recall_events_backfilled", True)
 
     def close(self) -> None:
         self.db.close()
@@ -208,6 +264,60 @@ class RuntimeStore:
                 raise
         return [r["text"] for r in rows]
 
+    # ------------------------------------------------------------------ session prompts
+    def set_session_prompt(self, agent_id: str, session_id: str, prompt: str, cwd: str = "") -> None:
+        """Remember what the user just asked, so a Stop hook that only carries the final
+        assistant message can still be paired into a complete turn."""
+        if not session_id or not prompt:
+            return
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO session_prompts(key,agent_id,session_id,prompt,cwd,updated_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET agent_id=excluded.agent_id,session_id=excluded.session_id,"
+                "prompt=excluded.prompt,cwd=excluded.cwd,updated_at=excluded.updated_at",
+                (f"{agent_id}|{session_id}", agent_id, session_id, prompt, cwd, time.time()),
+            )
+            self.db.commit()
+
+    def get_session_prompt(self, agent_id: str, session_id: str, max_age_seconds: float = 7 * 86400) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        row = self.db.execute(
+            "SELECT prompt,cwd,updated_at FROM session_prompts WHERE key=? AND updated_at>=?",
+            (f"{agent_id}|{session_id}", time.time() - max_age_seconds),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def push_session_prompt_history(self, agent_id: str, session_id: str, prompt: str, cwd: str = "",
+                                    keep: int = 5, max_chars: int = 300) -> None:
+        """Append this turn's prompt and keep only the newest `keep` for the session."""
+        if not session_id or not prompt:
+            return
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO session_prompt_history(agent_id,session_id,prompt,cwd,created_at) VALUES(?,?,?,?,?)",
+                (agent_id, session_id, prompt[:max_chars], cwd, time.time()),
+            )
+            self.db.execute(
+                "DELETE FROM session_prompt_history WHERE agent_id=? AND session_id=? AND id NOT IN ("
+                "SELECT id FROM session_prompt_history WHERE agent_id=? AND session_id=? ORDER BY id DESC LIMIT ?)",
+                (agent_id, session_id, agent_id, session_id, keep),
+            )
+            self.db.commit()
+
+    def get_session_prompt_history(self, agent_id: str, session_id: str, limit: int = 3) -> list[dict[str, str]]:
+        """The newest `limit` prompts with their folders, oldest first.
+
+        Called before pushing the current turn, so it excludes it. The folder lets the caller keep
+        private-folder prompts away from remote models."""
+        if not session_id:
+            return []
+        rows = self.db.execute(
+            "SELECT prompt,cwd FROM session_prompt_history WHERE agent_id=? AND session_id=? ORDER BY id DESC LIMIT ?",
+            (agent_id, session_id, limit),
+        ).fetchall()
+        return [{"prompt": row["prompt"], "cwd": row["cwd"]} for row in reversed(rows)]
+
     # ------------------------------------------------------------------ transcript progress
     def transcript_state(self, path: str) -> dict[str, Any] | None:
         row = self.db.execute("SELECT * FROM transcripts WHERE path=?", (path,)).fetchone()
@@ -221,6 +331,9 @@ class RuntimeStore:
                 (path, agent_id, sent, mtime, int(skip)),
             )
             self.db.commit()
+
+    def transcript_states(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.db.execute("SELECT * FROM transcripts ORDER BY mtime DESC")]
 
     def release_job(self, job_id: str) -> None:
         """Put a claimed job back without counting the attempt (e.g. no model configured yet)."""
@@ -242,6 +355,8 @@ class RuntimeStore:
             "events_log": ("DELETE FROM events_log WHERE created_at<?", cutoff_iso),
             "session_memories": ("DELETE FROM session_memories WHERE delivered_at<?", time.time() - 3 * 86400),
             "pending_context": ("DELETE FROM pending_context WHERE taken_at IS NOT NULL OR created_at<?", time.time() - 86400),
+            "session_prompts": ("DELETE FROM session_prompts WHERE updated_at<?", time.time() - 7 * 86400),
+            "session_prompt_history": ("DELETE FROM session_prompt_history WHERE created_at<?", time.time() - 7 * 86400),
         }
         removed = {}
         with self._lock:
@@ -356,12 +471,37 @@ class RuntimeStore:
         from .model_gateway import redact_text
 
         query = redact_text(query)
+        now = time.time()
         with self._lock:
             self.db.execute(
                 "INSERT INTO deliveries(agent_id,session_id,query,memory_ids,strategy_version,created_at) VALUES(?,?,?,?,?,?)",
                 (agent_id, session_id, query, json.dumps(memory_ids), strategy, iso_now()),
             )
+            # Only automatic Agent recalls count as "use"; manual CLI queries are not usage.
+            if strategy.startswith("recall-v2") and memory_ids:
+                day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO recall_events(memory_id,session_id,agent_id,day,at) VALUES(?,?,?,?,?)",
+                    [(m, session_id, agent_id, day, now) for m in memory_ids],
+                )
             self.db.commit()
+
+    def recall_rows(self, days: float | None = None) -> list[dict[str, Any]]:
+        """Per-memory recall history, already deduplicated per session and day."""
+        sql = "SELECT memory_id,session_id,agent_id,day,at FROM recall_events"
+        params: tuple[Any, ...] = ()
+        if days:
+            sql += " WHERE at>=?"
+            params = (time.time() - days * 86400,)
+        return [dict(row) for row in self.db.execute(sql, params).fetchall()]
+
+    def recall_counts(self, days: float | None = None) -> dict[str, int]:
+        return {row["memory_id"]: row["n"] for row in self.db.execute(
+            "SELECT memory_id,COUNT(*) n FROM recall_events"
+            + (" WHERE at>=?" if days else "")
+            + " GROUP BY memory_id",
+            ((time.time() - days * 86400,) if days else ()),
+        ).fetchall()}
 
     def audit(self, kind: str, payload: dict[str, Any]) -> None:
         from .model_gateway import redact_data
@@ -387,6 +527,18 @@ class RuntimeStore:
 
     def recent_model_calls(self, limit: int = 50) -> list[dict[str, Any]]:
         return [dict(r) for r in self.db.execute("SELECT * FROM model_calls ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+
+    def delivered_before(self, agent_id: str, session_id: str, until: str, limit: int = 2) -> list[str]:
+        """Ids injected into the session's latest `limit` recalls up to `until` (ISO time), newest first.
+
+        A turn is captured after its prompt was answered, so these are what the Agent was shown
+        while answering it and the turn before."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT memory_ids FROM deliveries WHERE agent_id=? AND session_id=? AND created_at<=? "
+                "AND strategy_version LIKE 'recall-v2%' ORDER BY id DESC LIMIT ?",
+                (agent_id, session_id, until, limit)).fetchall()
+        return list(dict.fromkeys(i for r in rows for i in json.loads(r["memory_ids"])))
 
     def recent_deliveries(self, limit: int = 50) -> list[dict[str, Any]]:
         return [dict(r) for r in self.db.execute("SELECT * FROM deliveries ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]

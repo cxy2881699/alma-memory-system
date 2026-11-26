@@ -6,8 +6,9 @@
 - `PROJECT`：本轮所在的项目名称；为空表示不在任何项目里。
 - `CONTEXT`：上一轮对话的摘要，只用于理解指代，不能作为证据。
 - `TURN`：本轮对话，包含 `user`（用户原话）、`assistant`（Agent 的回复）、`tools`（工具调用摘要）。
-- `KNOWN_MEMORIES`：与本轮相关的已有记忆，每条有 `id`、`type`、`content`、`conditions`、`status`。
+- `KNOWN_MEMORIES`：与本轮相关的已有记忆，每条有 `id`、`type`、`content`、`conditions`、`status`。带 `just_shown: true` 的，是 Agent 回答本轮和上一轮时刚从记忆里拿到的内容。
 - `KNOWN_ENTITIES`：本轮提到的已有实体（人、项目、模块、工具等），每个有 `name`、`type`、`aliases`。
+- `KNOWN_CATEGORIES`：库里已有的类别名。给记忆归类时优先用这里的写法。
 - `KNOWN_EPISODES`：同一项目里正在进行的经历（一件跨越多轮对话的事），每个有 `id`、`title`、`goal`、`status`、`recent_steps`。
 
 ## 什么值得记住
@@ -38,6 +39,8 @@
 
 `target_id` 只能使用 `KNOWN_MEMORIES` 中出现过的 `id`。
 
+用户纠正或否定 Agent 刚说的话（"不对""已经换了""不是这样"）时，先看 `just_shown` 的记忆：Agent 的说法多半来自其中一条。那一条被推翻时用 `supersede` 指向它，只是补充时用 `update`，不要另起一条 `add`。
+
 ## 区分"用户"和"Agent 自己"（必须遵守）
 
 每条候选记忆都要标记 `claim`，说明这条记忆到底是谁的：
@@ -45,6 +48,7 @@
 - `user_instruction`：用户提出的要求、指令或委托，例如"用户要求把登录按钮改成蓝色"。请求本身通常只是一次性指令，除非用户明确要求以后都这样做，否则**不要**记成长久记忆。
 - `user_fact`：用户本人陈述的事实、经历、偏好、决定或约定，例如"用户偏好 pnpm""用户住在杭州"。
 - `agent_action`：Agent 自己执行的操作、修改、命令或工具调用，例如"Agent 把登录按钮改成了蓝色""Agent 执行了 pnpm test"。
+- `agent_observation`：Agent 对记忆系统、工具调用或检索结果的客观记录，例如"2026-11-16 Agent 检索'Parfit'无命中""记忆 Hub 返回了 5 条记忆"。`type` 用 `event`，`epistemic` 必须是 `observed`，证据必须来自 `assistant` 或 `tool`，内容以"Agent"作主语并写明日期和检索词。这类记录不是用户知识。
 
 硬性规则：
 
@@ -62,6 +66,18 @@
 - `evidence`：至少一条。`role` 是 `user` / `assistant` / `tool`，`quote` 必须是对应原文中**逐字存在**的片段（10～80 字为宜）。找不到逐字证据就不要输出这条。
 - `keywords`：3～8 个以后可能用来找到它的词，包括同义词、英文名、缩写。
 - `entities`：这条记忆涉及的具体对象，最多 8 个。`name` 必须是本轮原文里出现过的写法；如果它就是 `KNOWN_ENTITIES` 里的某个实体，用那个实体的 `name`，本轮的其他叫法放进 `aliases`。`type` 取 `person`（人）、`project`（项目）、`component`（模块、服务、文件、接口、数据表）、`tool`（工具、库、平台）、`organization`（公司、团队）、`concept`（概念、流程）、`place`、`other`。用户本人、"项目""代码"这类泛称不算实体。
+
+## 理解：推理、场景、领域和类别
+
+`add`、`update`、`supersede` 的记忆还要写出你对它的理解，让以后换一种说法提问时也能找到它。`support` 不写。
+
+- `inference`：从 `content` 能直接推出、但用户没说出口的结论，一句话。例如"用户对青霉素过敏"推出"用药需避开青霉素类"；"用户用 pnpm 管理依赖"推出"安装依赖时用 pnpm 而不是 npm"。推不出有用的结论就留空，不要复述 `content`。
+- `applies_when`：以后什么情况下需要想起这条记忆，写具体场景。例如"问某种药能不能吃、看病开药时"、"给这个项目装依赖或写安装命令时"。不要写"用户日常生活中""工作时"这种什么都能套上的话；想不出具体场景就留空。
+- `domain`：从下面选一个：`个人资料`、`健康用药`、`饮食`、`生活习惯`、`喜好`、`人际关系`、`工作项目`、`工具环境`、`代码规范`、`其他`。
+- `categories`：这条记忆所说对象的类别，从具体到宽泛，最多 3 级。例如 `["青霉素类", "抗生素", "药物"]`、`["包管理器", "开发工具"]`。用名词，2～10 个字，优先使用 `KNOWN_CATEGORIES` 里的写法。对象太具体、没有有意义的类别时留空。
+- `category_members`：`categories` 第一项里常见的具体成员，最多 6 个，必须是真实存在的名称。例如 `["阿莫西林", "氨苄西林", "哌拉西林"]`、`["npm", "yarn", "pnpm"]`。拿不准就少写或留空，宁可少写也不要编造。
+
+这些字段是你的推断，不需要原文证据，但不能改变 `content` 的意思；`content` 仍然只写有逐字证据的内容。
 
 ## 经历：一件事的过程
 
@@ -86,7 +102,7 @@
       "op": "add | support | update | supersede | dispute",
       "target_id": "已有记忆 id，add 时为 null",
       "type": "decision | convention | preference | fact | experience | event | todo",
-      "claim": "user_instruction | user_fact | agent_action",
+      "claim": "user_instruction | user_fact | agent_action | agent_observation",
       "scope": "project | user",
       "content": "陈述句",
       "epistemic": "explicit | observed | inferred",
@@ -96,6 +112,11 @@
       "valid_to": "YYYY-MM-DD 或 null",
       "keywords": ["..."],
       "entities": [{"name": "Polar", "type": "tool", "aliases": [], "description": "一句话说明"}],
+      "inference": "推出的结论，或空",
+      "applies_when": "需要它的具体场景，或空",
+      "domain": "工作项目",
+      "categories": ["具体类别", "更宽的类别"],
+      "category_members": ["成员"],
       "evidence": [{"role": "user", "quote": "逐字原文"}]
     }
   ],

@@ -55,3 +55,30 @@ async def test_same_name_resolves_to_the_existing_entity(hub, two_agents):
     entities = hub.repository.list_entities()
     assert len(entities) == 1 and entities[0].aliases == ["polar.sh"]
     assert all(m.entities == [entities[0].id] for m in hub.repository.list_memories())
+
+
+@pytest.mark.asyncio
+async def test_graph_node_size_stats_count_conversations_and_auto_recalls(hub):
+    a = hub.register_agent("claude-code", "claude")["agent_id"]
+    use_fake_gateway(hub, [
+        {"memories": [proposal("支付用 Polar", "支付用 Polar", [{"name": "Polar", "type": "tool"}])]},
+        {"memories": [proposal("Polar 支持美元", "Polar 支持美元", [{"name": "Polar", "type": "tool"}])]},
+    ])
+    hub.cognition.ingest_many([
+        SourceEvent(event_id=f"evt_size{i}", agent_id=a, session_id=f"session-{i}", occurred_at=utcnow(),
+                    user_text=("支付用 Polar", "Polar 支持美元")[i])
+        for i in range(2)
+    ], author=a)
+    await hub.process_pending()
+    memory_ids = [m.id for m in hub.repository.list_memories()]
+    hub.runtime.log_delivery(a, "session-1", "问题", memory_ids, "recall-v2")
+    hub.runtime.log_delivery(a, "session-1", "问题", memory_ids, "manual")
+    data = hub.memory_graph()
+    polar = next(n for n in data["nodes"] if n["kind"] == "entity" and n["label"] == "Polar")
+    assert polar["stats"]["conversations_all"] == 2
+    assert polar["stats"]["conversations_90d"] == 2
+    assert polar["stats"]["memories"] == 2
+    # Only automatic Agent recalls count; the manual delivery is ignored.
+    assert polar["stats"]["recalls_all"] == 1
+    assert polar["stats"]["recalls_90d"] == 1
+    assert polar["stats"]["recalls_30d"] == 1

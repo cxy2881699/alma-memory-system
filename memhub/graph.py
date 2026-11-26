@@ -10,13 +10,14 @@ from collections.abc import Iterable
 from typing import Any
 
 from .entities import normalize
-from .index import _json, processed_keys, usable_previous
+from .index import (MAX_TAXONOMY_HOPS, _json, _latest_turns, category_names, closest_categories, processed_keys,
+                    taxonomy_rows, usable_previous)
 from .models import Entity, EntityRelation, Episode, Memory, SourceEvent, content_hash, iso_now
 from .repository import GitMemoryRepository
-from .text import terms
+from .text import add_words, terms
 
 # Bump when what is stored in Neo4j changes; an older graph is then rebuilt from Git on start.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "4"  # 4: categories and their taxonomy
 
 SCHEMA = (
     "CREATE CONSTRAINT memory_id IF NOT EXISTS FOR (n:Memory) REQUIRE n.id IS UNIQUE",
@@ -28,7 +29,9 @@ SCHEMA = (
     "CREATE INDEX event_id IF NOT EXISTS FOR (n:Event) ON (n.event_id)",
     "CREATE INDEX event_session IF NOT EXISTS FOR (n:Event) ON (n.agent_id, n.session_id)",
     "CREATE INDEX entity_space IF NOT EXISTS FOR (n:Entity) ON (n.space)",
-    # Terms are pre-tokenised by text.terms (Latin words + CJK bigrams), so whitespace analysis keeps
+    "CREATE CONSTRAINT category_name IF NOT EXISTS FOR (n:Category) REQUIRE n.name IS UNIQUE",
+    "CREATE INDEX is_a_memory IF NOT EXISTS FOR ()-[r:IS_A]-() ON (r.memory_id)",
+    # Terms are pre-tokenised by text.terms (Latin words + jieba words), so whitespace analysis keeps
     # lexical scores identical to the embedded fallback index.
     "CREATE FULLTEXT INDEX memory_terms IF NOT EXISTS FOR (n:Memory) ON EACH [n.terms] "
     "OPTIONS {indexConfig: {`fulltext.analyzer`: 'whitespace'}}",
@@ -86,6 +89,21 @@ CALL (m) { MATCH (m)-[r:REL|ABOUT|SUPPORTED_BY]->() DELETE r }
 CALL (m, row) { UNWIND row.memories AS t MERGE (x:Memory {id: t.id}) MERGE (m)-[:REL {type: t.type}]->(x) }
 CALL (m, row) { UNWIND row.events AS k MATCH (e:Event {key: k}) MERGE (m)-[:SUPPORTED_BY]->(e) }
 CALL (m, row) { UNWIND row.entities AS id MATCH (n:Entity {id: id}) MERGE (m)-[:ABOUT]->(n) }
+CALL (m) { MATCH (m)-[r:IN_CATEGORY]->() DELETE r }
+CALL (m, row) { UNWIND row.categories AS c MERGE (n:Category {name: c.name}) MERGE (m)-[:IN_CATEGORY {rank: c.rank}]->(n) }
+CALL (m) { MATCH ()-[r:IS_A {memory_id: m.id}]->() DELETE r }
+CALL (m, row) { UNWIND row.taxonomy AS t MERGE (a:Category {name: t.narrower}) MERGE (b:Category {name: t.broader})
+                MERGE (a)-[:IS_A {memory_id: m.id, space: m.space}]->(b) }
+"""
+
+# Categories are shared by name; an IS_A edge is one memory's word for it, so it goes when that memory does.
+MEMORIES_IN_CATEGORIES = f"""
+MATCH (start:Category) WHERE start.name IN $names
+MATCH path = (start)-[:IS_A*0..{MAX_TAXONOMY_HOPS}]->(c:Category)
+WHERE all(r IN relationships(path) WHERE r.space IN $spaces)
+WITH c, min(length(path)) AS hops
+MATCH (m:Memory)-[r:IN_CATEGORY]->(c) WHERE m.space IN $spaces AND m.status IN $statuses
+RETURN m.json AS json, c.name AS category, r.rank AS rank, hops
 """
 
 UPSERT_EVENTS = """
@@ -119,11 +137,15 @@ def _memory_row(memory: Memory) -> dict[str, Any]:
     return {
         "id": memory.id, "space": memory.space, "status": memory.status.value, "layer": memory.layer,
         "created_at": memory.created_at.isoformat(), "updated_at": memory.updated_at.isoformat(),
-        "terms": " ".join(terms(text)), "text_hash": content_hash(text), "embedding_policy": policy,
+        # The scene is part of the hash: a new scene clears the vector, and backfill then embeds both.
+        "terms": " ".join(terms(text)), "embedding_policy": policy,
+        "text_hash": content_hash([text, memory.applies_when] if memory.applies_when else text),
         "json": _json(memory.model_dump(mode="json")),
         "memories": [{"id": t, "type": kind} for t, kind in sorted(targets)],
         "events": sorted({f"{e.event_id}@{e.revision}" for e in memory.evidence if e.role != "memory"}),
         "entities": memory.entities,
+        "categories": [{"name": name, "rank": rank} for rank, name in enumerate(memory.categories)],
+        "taxonomy": [{"narrower": a, "broader": b} for a, b in taxonomy_rows(memory)],
     }
 
 
@@ -204,14 +226,19 @@ class GraphIndex:
         deprecated = repository.deprecated_events()
         processed = processed_keys(repository)
         with self.driver.session(database=self.database) as session:
-            session.run("MATCH (n) WHERE n:Memory OR n:Event OR n:Entity OR n:Episode "
+            session.run("MATCH (n) WHERE n:Memory OR n:Event OR n:Entity OR n:Episode OR n:Category "
                         "CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 2000 ROWS").consume()
+        entities = repository.list_entities()
+        # Names first: events and memories are tokenised with them already in the dictionary.
+        add_words(name for entity in entities for name in entity.names())
+        memories = repository.list_memories()
+        add_words(name for memory in memories for name in category_names(memory))
         events = [_event_row(e, e.key in processed, e.event_id in deprecated) for e in repository.list_events()]
         for rows in _batches(events):
             self._run(UPSERT_EVENTS, rows=rows)
-        for rows in _batches([_entity_row(e) for e in repository.list_entities()]):
+        for rows in _batches([_entity_row(e) for e in entities]):
             self._run(UPSERT_ENTITIES, rows=rows)
-        for rows in _batches([_memory_row(m) for m in repository.list_memories()]):
+        for rows in _batches([_memory_row(m) for m in memories]):
             self._run(UPSERT_MEMORIES, rows=rows)
         # Episodes are written in start order so each one can link to the episode it follows.
         for rows in _batches([_episode_row(e) for e in sorted(repository.list_episodes(), key=lambda e: e.started_at)]):
@@ -226,7 +253,33 @@ class GraphIndex:
 
     # ------------------------------------------------------------------ memories
     def upsert_memory(self, memory: Memory) -> None:
+        add_words(category_names(memory))
         self._run(UPSERT_MEMORIES, rows=[_memory_row(memory)])
+
+    # ------------------------------------------------------------------ categories
+    def categories_in(self, spaces: list[str], statuses: list[str]) -> dict[str, int]:
+        if not spaces or not statuses:
+            return {}
+        rows = self._run("MATCH (m:Memory)-[:IN_CATEGORY]->(c:Category) WHERE m.space IN $spaces AND m.status IN $statuses "
+                         "RETURN c.name AS name, count(m) AS n", spaces=spaces, statuses=statuses)
+        return {r["name"]: r["n"] for r in rows}
+
+    def taxonomy_names(self, spaces: list[str]) -> set[str]:
+        if not spaces:
+            return set()
+        rows = self._run("MATCH (a:Category)-[r:IS_A]->(b:Category) WHERE r.space IN $spaces RETURN a.name AS a, b.name AS b",
+                         spaces=spaces)
+        return {name for r in rows for name in (r["a"], r["b"])}
+
+    def memories_in_categories(self, names: list[str], spaces: list[str], statuses: list[str],
+                               limit: int = 50) -> list[dict[str, Any]]:
+        if not names or not spaces or not statuses:
+            return []
+        rows = self._run(MEMORIES_IN_CATEGORIES, names=list(dict.fromkeys(normalize(n) for n in names)),
+                         spaces=spaces, statuses=statuses)
+        return closest_categories(
+            [{"memory": Memory.model_validate_json(r["json"]), "category": r["category"], "rank": r["rank"],
+              "hops": r["hops"]} for r in rows], limit)
 
     def memory_candidates(self, query_terms: list[str], spaces: list[str], statuses: list[str], limit: int = 200) -> list[dict[str, Any]]:
         if not spaces or not statuses or not query_terms:
@@ -238,6 +291,41 @@ class GraphIndex:
             q=_lucene(query_terms), cand=limit * 5, spaces=spaces, statuses=statuses, limit=limit,
         )
         return [{"memory": Memory.model_validate_json(r["json"]), "terms": set(r["terms"].split())} for r in rows]
+
+    def entity_counts(self, statuses: list[str]) -> tuple[int, dict[str, int]]:
+        """(memories with one of the statuses, how many of them each entity is about)."""
+        if not statuses:
+            return 0, {}
+        total = self._run("MATCH (m:Memory) WHERE m.status IN $statuses RETURN count(m) AS n", statuses=statuses)[0]["n"]
+        rows = self._run("MATCH (m:Memory)-[:ABOUT]->(n:Entity) WHERE m.status IN $statuses "
+                         "RETURN n.id AS id, count(m) AS n", statuses=statuses)
+        return total, {r["id"]: r["n"] for r in rows}
+
+    def term_fingerprint(self) -> tuple:
+        """Changes whenever a memory or a turn is written, so cached word rarity knows to recount."""
+        row = self._run("CALL { MATCH (m:Memory) RETURN count(m) AS memories, max(m.updated_at) AS latest } "
+                        "CALL { MATCH (e:Event) RETURN count(e) AS events, sum(CASE WHEN e.deprecated THEN 1 ELSE 0 END) AS gone } "
+                        "RETURN memories, latest, events, gone")[0]
+        return (self.generation, row["memories"], str(row["latest"]), row["events"], row["gone"])
+
+    def term_documents(self, statuses: list[str], known: dict[str, set[str]] | None = None
+                       ) -> tuple[list[set[str]], dict[str, set[str]]]:
+        """(memory term sets, user-turn term sets by event key): the corpus for word rarity.
+
+        Only the latest revision of each turn counts; turns already in `known` are not fetched again."""
+        if not statuses:
+            return [], {}
+        known = known or {}
+        memories = self._run("MATCH (m:Memory) WHERE m.status IN $statuses RETURN m.terms AS terms", statuses=statuses)
+        keys = [r["key"] for r in self._run(
+            "MATCH (e:Event) WHERE NOT e.deprecated WITH e.event_id AS id, max(e.revision) AS rev "
+            "MATCH (e:Event {event_id: id, revision: rev}) WHERE NOT e.deprecated RETURN e.key AS key")]
+        missing = [k for k in keys if k not in known]
+        rows = self._run("MATCH (e:Event) WHERE e.key IN $keys RETURN e.key AS key, e.json AS json", keys=missing) \
+            if missing else []
+        fresh = {r["key"]: set(terms(SourceEvent.model_validate_json(r["json"]).user_text)) for r in rows}
+        turns = {k: known[k] if k in known else fresh.get(k, set()) for k in keys}
+        return [set((r["terms"] or "").split()) for r in memories], {k: t for k, t in turns.items() if t}
 
     def recallable_memories(self, spaces: list[str] | None, statuses: list[str]) -> list[Memory]:
         if spaces == [] or not statuses:
@@ -321,6 +409,7 @@ class GraphIndex:
 
     # ------------------------------------------------------------------ entities
     def upsert_entity(self, entity: Entity) -> None:
+        add_words(entity.names())
         self._run(UPSERT_ENTITIES, rows=[_entity_row(entity)])
 
     def entities_in(self, spaces: list[str]) -> list[Entity]:
@@ -419,6 +508,17 @@ class GraphIndex:
             agent=event.agent_id, session=event.session_id, space=event.space, turn=event.turn_index,
         )
         return usable_previous(event, (SourceEvent.model_validate_json(r["json"]) for r in rows))
+
+    def recent_session_events(self, agent_id: str, session_id: str, spaces: list[str], limit: int = 2) -> list[SourceEvent]:
+        """The session's latest captured turns the caller may read, newest first."""
+        if not session_id or not spaces:
+            return []
+        rows = self._run(
+            "MATCH (e:Event {agent_id: $agent, session_id: $session}) WHERE e.space IN $spaces AND NOT e.deprecated "
+            "RETURN e.json AS json ORDER BY e.turn_index DESC, e.revision DESC LIMIT $cand",
+            agent=agent_id, session=session_id, spaces=spaces, cand=limit * 3,
+        )
+        return _latest_turns((SourceEvent.model_validate_json(r["json"]) for r in rows), limit)
 
     def event_candidates(self, query_terms: list[str], spaces: list[str], unprocessed_only: bool, limit: int = 50) -> list[dict[str, Any]]:
         if not spaces or not query_terms:
