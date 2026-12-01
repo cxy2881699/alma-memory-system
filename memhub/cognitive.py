@@ -47,13 +47,19 @@ from .models import (
 from .recall import Recaller
 from .repository import GitMemoryRepository
 from .runtime import RuntimeStore
+from . import known_memories, tools as tool_records
+from .extraction_input import context_turns, is_continuation, shown_user_text, turn_segments, wants_earlier
+from .recall import Gate
 from .text import strip_memory_context, truncate
 from .understanding import parse as parse_understanding
 
-POLICY_VERSION = "extract-v4"  # 4: inference, applies_when, domain, categories
+POLICY_VERSION = "extract-v5"  # 5: whole turns, several earlier turns, gated and graph-expanded known memories
 # A turn's time is when its prompt arrived; the recall that answered it is logged a moment later.
 JUST_SHOWN_GRACE = timedelta(seconds=30)
-JUST_SHOWN_LIMIT = 8
+# One model call may propose this many memories; a turn split into segments gets this many per segment.
+MAX_PROPOSALS = 12
+# Below this many characters a prompt leans on the turn it answers.
+SHORT_INPUT_CHARS = 30
 # Category names shown to the extraction model so it reuses them instead of coining near-duplicates.
 KNOWN_CATEGORIES_LIMIT = 40
 MEMORY_TYPES = {"decision", "convention", "preference", "fact", "experience", "event", "todo", "insight"}
@@ -166,6 +172,7 @@ class Cognition:
             event.user_text = redact_text(strip_memory_context(event.user_text))
             event.assistant_text = redact_text(strip_memory_context(event.assistant_text))
             event.tools = redact_data(event.tools)
+            self.repository.offload_tool_results(event, int(self.runtime.settings()["capture"]["tool_blob_bytes"]))
             if not event.user_text and not event.assistant_text:
                 receipts.append(EventReceipt(event_id=event.event_id, revision=event.revision, status="rejected", detail="empty"))
                 continue
@@ -264,47 +271,63 @@ class Cognition:
             self.index.mark_event_processed(event.key)
             return existing
         settings = self.runtime.settings()
+        es = settings["extract"]
         spaces = list(dict.fromkeys([event.space, "user/shared"]))
+        tools = self.repository.resolved_tools(event)
+        earlier_limit = es["context_turns_backref"] if wants_earlier(event.user_text) else es["context_turns"]
+        previous = self.index.previous_events(event, int(earlier_limit))
         query = f"{event.user_text}\n{event.assistant_text[:2000]}"
-        vector = await asyncio.to_thread(self.vector_for_text, query) if self.vector_for_text else None
-        # Earlier observations are shown so a repeated one merges instead of piling up.
-        known = {h.memory.id: h.memory for h in self.recaller.search(query, spaces, limit=settings["extract"]["top_k"], vector=vector,
-                                                                     skip_claims=frozenset({Claim.agent_action}))}
-        shown = self._just_shown(event, spaces, known)
-        known.update(shown)
-        previous = self.index.previous_event(event)
-        project = self.repository.get_project(event.project_id) if event.project_id else None
-        max_chars = settings["extract"]["max_turn_chars"]
+        if previous and (is_continuation(event.user_text) or len(shown_user_text(event.user_text)) < SHORT_INPUT_CHARS):
+            # "直接修改 1+2+3" says nothing searchable; what it answers does.
+            query = f"{previous[0].user_text}\n{previous[0].assistant_text[-2000:]}\n{query}"
+        vector = await asyncio.to_thread(self.vector_for_text, query[:4000]) if self.vector_for_text else None
         visible = {e.id: e for e in self.index.entities_in(spaces)}
-        linked = [visible[i] for i in link(query, visible.values())]
+        linked_ids = link(query, visible.values())
+        episodes = self._open_episodes(event)
+        chosen = known_memories.select(
+            self.recaller, self.index, query, spaces, Gate.from_settings(settings["recall"]), vector, linked_ids,
+            self._just_shown(event, spaces, {}), episodes, self.repository.get_memory, int(es["known_chars"]))
+        known = {memory_id: memory for memory_id, (memory, _) in chosen.items()}
+        project = self.repository.get_project(event.project_id) if event.project_id else None
         payload = {
             "NOW": datetime.now().astimezone().isoformat(timespec="minutes"),
             "PROJECT": project.name if project else "",
-            "CONTEXT": {"user": truncate(previous.user_text, 600), "assistant": truncate(previous.assistant_text, 600)} if previous else None,
-            "TURN": {
-                "user": truncate(event.user_text, max_chars),
-                "assistant": truncate(event.assistant_text, max_chars),
-                "tools": [{"name": t.get("name"), "summary": truncate(str(t.get("summary", "")), 400)} for t in event.tools[:20]],
-            },
-            "KNOWN_MEMORIES": [
-                {"id": m.id, "type": m.type, "content": m.content, "conditions": m.conditions, "status": m.status.value,
-                 **({"just_shown": True} if m.id in shown else {})}
-                for m in known.values()
-            ],
-            "KNOWN_ENTITIES": [{"name": e.name, "type": e.type, "aliases": e.aliases} for e in linked[:30]],
+            "CONTEXT": context_turns(previous, self.repository.resolved_tools, int(es["context_chars"])),
+            "KNOWN_MEMORIES": [known_memories.entry(memory, via) for memory, via in chosen.values()],
+            "KNOWN_ENTITIES": [{"name": visible[i].name, "type": visible[i].type, "aliases": visible[i].aliases}
+                               for i in linked_ids[:30]],
             "KNOWN_CATEGORIES": self._known_categories(query, spaces),
             "KNOWN_EPISODES": [
                 {"id": e.id, "title": e.title, "goal": e.goal, "status": e.status,
                  "recent_steps": [f"{s.kind}: {s.text}" for s in e.steps[-3:]]}
-                for e in self._open_episodes(event)
+                for e in episodes
             ],
         }
-        result = await self.gateway.generate_json("extract", load_prompt("extract", self.home), payload)
-        proposals = result.get("memories", []) if isinstance(result, dict) else result
-        if not isinstance(proposals, list):
-            raise CognitiveError("extraction output must contain a memories list")
-        return self.apply_extraction(event, proposals, known, model_version, commit_id,
-                                     extra=result if isinstance(result, dict) else None)
+        prompt = load_prompt("extract", self.home)
+        room = max(int(es["min_segment_chars"]),
+                   int(es["max_input_chars"]) - len(prompt) - len(json.dumps(payload, ensure_ascii=False)))
+        segments = turn_segments(event, tools, room)
+        if len(segments) > 1:
+            self.runtime.audit("extract.split", {"event": event.key, "segments": len(segments)})
+        proposals: list[Any] = []
+        extra: dict[str, Any] = {"relations": [], "episode": None}
+        for turn in segments:
+            request = {**payload, "TURN": turn}
+            if proposals:
+                request["EARLIER_SEGMENTS"] = [str(p.get("content") or "") for p in proposals if isinstance(p, dict)]
+            result = await self.gateway.generate_json("extract", prompt, request)
+            found = result.get("memories", []) if isinstance(result, dict) else result
+            if not isinstance(found, list):
+                raise CognitiveError("extraction output must contain a memories list")
+            proposals.extend(found)
+            if isinstance(result, dict):
+                if isinstance(result.get("relations"), list):
+                    extra["relations"].extend(result["relations"])
+                episode = result.get("episode")
+                if isinstance(episode, dict) and str(episode.get("op") or "none").lower() != "none":
+                    extra["episode"] = episode
+        return self.apply_extraction(event, proposals, known, model_version, commit_id, extra=extra,
+                                     max_proposals=MAX_PROPOSALS * len(segments))
 
     def _just_shown(self, event: SourceEvent, spaces: list[str], known: dict[str, Memory]) -> dict[str, Memory]:
         """Memories the Agent was given while answering this turn or the one before.
@@ -321,8 +344,6 @@ class Cognition:
             memory = self.repository.get_memory(memory_id)
             if memory is not None and memory.status in RECALLABLE and memory.space in spaces:
                 shown[memory.id] = memory
-            if len(shown) >= JUST_SHOWN_LIMIT:
-                break
         return shown
 
     def _known_categories(self, text: str, spaces: list[str]) -> list[str]:
@@ -368,7 +389,7 @@ class Cognition:
         sources = {
             "user": _norm(event.user_text),
             "assistant": _norm(event.assistant_text),
-            "tool": _norm(json.dumps(event.tools, ensure_ascii=False)),
+            "tool": _norm(tool_records.searchable(self.repository.resolved_tools(event))),
         }
         result: list[Evidence] = []
         for item in raw if isinstance(raw, list) else []:
@@ -381,14 +402,16 @@ class Cognition:
         return result[:3]
 
     def apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
-                         model_version: str, commit_id: str | None = None, extra: dict | None = None) -> CognitiveCommit:
+                         model_version: str, commit_id: str | None = None, extra: dict | None = None,
+                         max_proposals: int = MAX_PROPOSALS) -> CognitiveCommit:
         with self.repository.transaction():
-            return self._apply_extraction(event, proposals, known, model_version, commit_id, extra or {})
+            return self._apply_extraction(event, proposals, known, model_version, commit_id, extra or {}, max_proposals)
 
     def _apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
-                          model_version: str, commit_id: str | None, extra: dict) -> CognitiveCommit:
+                          model_version: str, commit_id: str | None, extra: dict,
+                          max_proposals: int = MAX_PROPOSALS) -> CognitiveCommit:
         changes = Changes(self.repository)
-        for proposal in proposals[:12]:
+        for proposal in proposals[:max_proposals]:
             if not isinstance(proposal, dict):
                 continue
             op = str(proposal.get("op") or "add").lower()
@@ -476,7 +499,7 @@ class Cognition:
 
     def _entities(self, event: SourceEvent, raw: Any, space: str, changes: Changes) -> list[str]:
         """Resolve proposed entities: reuse a visible entity of the same type sharing a name or alias, else create one."""
-        turn = f"{event.user_text}\n{event.assistant_text}\n{json.dumps(event.tools, ensure_ascii=False)}".casefold()
+        turn = f"{event.user_text}\n{event.assistant_text}\n{tool_records.searchable(self.repository.resolved_tools(event))}".casefold()
         spaces = list(dict.fromkeys([space, "user/shared"]))
         ids: list[str] = []
         for item in (raw if isinstance(raw, list) else [])[:8]:

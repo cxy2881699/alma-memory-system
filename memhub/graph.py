@@ -11,7 +11,7 @@ from typing import Any
 
 from .entities import normalize
 from .index import (MAX_TAXONOMY_HOPS, _json, _latest_turns, category_names, closest_categories, processed_keys,
-                    taxonomy_rows, usable_previous)
+                    taxonomy_rows, usable_context, usable_previous)
 from .models import Entity, EntityRelation, Episode, Memory, SourceEvent, content_hash, iso_now
 from .repository import GitMemoryRepository
 from .text import add_words, terms
@@ -508,6 +508,15 @@ class GraphIndex:
             agent=event.agent_id, session=event.session_id, space=event.space, turn=event.turn_index,
         )
         return usable_previous(event, (SourceEvent.model_validate_json(r["json"]) for r in rows))
+
+    def previous_events(self, event: SourceEvent, limit: int) -> list[SourceEvent]:
+        rows = self._run(
+            "MATCH (e:Event {agent_id: $agent, session_id: $session}) "
+            "WHERE e.space = $space AND e.turn_index < $turn AND NOT e.deprecated "
+            "RETURN e.json AS json ORDER BY e.turn_index DESC, e.revision DESC LIMIT $cand",
+            agent=event.agent_id, session=event.session_id, space=event.space, turn=event.turn_index, cand=limit * 4,
+        )
+        return usable_context(event, (SourceEvent.model_validate_json(r["json"]) for r in rows), limit)
 
     def recent_session_events(self, agent_id: str, session_id: str, spaces: list[str], limit: int = 2) -> list[SourceEvent]:
         """The session's latest captured turns the caller may read, newest first."""

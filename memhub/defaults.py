@@ -85,9 +85,16 @@ DEFAULTS: dict[str, Any] = {
         "backfill_batch": 16,
     },
     "extract": {
-        # Related memories shown to the model so it can update instead of duplicating.
-        "top_k": 12,
-        "max_turn_chars": 12000,
+        # Earlier turns of the session shown as context; more when the prompt points further back ("之前、刚才").
+        "context_turns": 5,
+        "context_turns_backref": 10,
+        # Characters for those turns. Their user text is always whole; only assistant middles are cut.
+        "context_chars": 16000,
+        # Characters for related existing memories (all gated hits, just-shown ones and graph neighbours).
+        "known_chars": 12000,
+        # One request's input. A turn that does not fit is split into segments; nothing of it is dropped.
+        "max_input_chars": 120000,
+        "min_segment_chars": 8000,
     },
     "consolidate": {
         # Local hour of the daily "sleep" pass; push follows it.
@@ -100,6 +107,8 @@ DEFAULTS: dict[str, Any] = {
         "push_daily": True,
     },
     "capture": {
+        # A tool output longer than this (bytes) is stored compressed under blobs/ instead of inside the turn.
+        "tool_blob_bytes": 65536,
         # Turns older than this are not back-filled when an agent is first connected.
         "backfill_days": 0,
         "scan_days": 7,

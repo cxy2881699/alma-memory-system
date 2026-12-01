@@ -13,7 +13,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from .text import strip_memory_context, truncate
+from . import tools as tool_records
+from .text import strip_memory_context
 
 USER_QUERY_RE = re.compile(r"<user_query>\s*(.*?)\s*</user_query>", re.S)
 CURSOR_TS_RE = re.compile(r"<timestamp>(.*?)\((UTC)([+-])(\d{1,2})(?::?(\d{2}))?\)\s*</timestamp>")
@@ -64,6 +65,8 @@ def _turn(tid: str, user: str, ts: float) -> dict:
 def parse_claude(path: str) -> dict | None:
     mtime = os.path.getmtime(path)
     sid, cwd, turns = None, None, []
+    # tool_use id -> the tool record its tool_result belongs to
+    calls: dict[str, dict] = {}
     for o in _lines(path):
         if o.get("isSidechain") or o.get("isCompactSummary") or o.get("isMeta"):
             continue
@@ -76,12 +79,14 @@ def parse_claude(path: str) -> dict | None:
                 text = content
             elif isinstance(content, list):
                 if content and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                    if turns and turns[-1]["tools"]:
-                        for b in content:
-                            c = b.get("content")
-                            if isinstance(c, list):
-                                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
-                            turns[-1]["tools"][-1]["summary"] += " → " + truncate(str(c or ""), 300)
+                    for b in content:
+                        tool = calls.get(str(b.get("tool_use_id") or ""))
+                        if tool is None and turns and turns[-1]["tools"]:
+                            tool = turns[-1]["tools"][-1]
+                        if tool is not None:
+                            tool["result"] = tool_records.record("", result=b.get("content"))["result"]
+                            if b.get("is_error") is True:
+                                tool["error"] = True
                     continue
                 text = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
             else:
@@ -99,8 +104,10 @@ def parse_claude(path: str) -> dict | None:
                 if b.get("type") == "text" and b.get("text"):
                     turns[-1]["assistant"].append(b["text"])
                 elif b.get("type") == "tool_use":
-                    turns[-1]["tools"].append({"name": str(b.get("name") or "tool"),
-                                               "summary": truncate(json.dumps(b.get("input") or {}, ensure_ascii=False), 400)})
+                    tool = tool_records.record(b.get("name"), b.get("input"))
+                    turns[-1]["tools"].append(tool)
+                    if b.get("id"):
+                        calls[str(b["id"])] = tool
     if not turns:
         return None
     return {"session": sid or Path(path).stem, "cwd": cwd, "turns": turns, "mtime": mtime}
@@ -111,12 +118,18 @@ def _codex_tool(it: dict) -> dict | None:
     if t == "CommandExecution":
         pc = it.get("parsed_cmd") or []
         cmd = pc[0].get("cmd") if pc and isinstance(pc[0], dict) else " ".join(it.get("command") or [])
-        return {"name": "exec", "summary": truncate(f"{cmd} (exit {it.get('exit_code')})", 400)}
+        output = str(it.get("aggregated_output") or "")
+        if it.get("exit_code") is not None:
+            output = f"{output}\n(exit {it.get('exit_code')})".strip()
+        return tool_records.record("exec", {"command": cmd}, output, error=it.get("status") == "failed")
     if t == "FileChange":
-        return {"name": "edit", "summary": truncate(", ".join((it.get("changes") or {}).keys()), 400)}
+        changes = it.get("changes") or {}
+        diffs = "\n".join(f"{path}\n{(c or {}).get('unified_diff', '')}" for path, c in changes.items() if isinstance(c, dict))
+        return tool_records.record("edit", {"paths": list(changes)}, "\n".join(filter(None, [str(it.get("stdout") or ""), diffs])),
+                                   error=it.get("status") == "failed")
     if t == "McpToolCall":
-        return {"name": f"mcp:{it.get('server')}.{it.get('tool')}",
-                "summary": truncate(json.dumps(it.get("arguments") or {}, ensure_ascii=False), 300)}
+        return tool_records.record(f"mcp:{it.get('server')}.{it.get('tool')}", it.get("arguments"), it.get("result"),
+                                   error=it.get("status") == "failed")
     return None
 
 
@@ -147,6 +160,10 @@ def parse_codex(path: str) -> dict | None:
     # Keep raw ResponseItems as a fallback because some rollouts persist message
     # content there even when the corresponding legacy event is absent.
     fallback_messages: dict[str, dict[str, list[str]]] = {}
+    # Newer rollouts record some tools only as response_item calls and outputs, paired by call_id.
+    # They are used for a turn only when it has no item_completed tool, so nothing is counted twice.
+    fallback_tools: dict[str, list[dict]] = {}
+    pending_calls: dict[str, dict] = {}
     active_tid: str | None = None
     saw_external = False
 
@@ -169,6 +186,19 @@ def parse_codex(path: str) -> dict | None:
             # ResponseItems do not consistently carry a turn ID. Attribute them
             # to the active task and use them only if event_msg has no message.
             if active_tid and not active_tid.startswith("external-import"):
+                kind = p.get("type")
+                if kind in ("function_call", "custom_tool_call", "local_shell_call"):
+                    tool = tool_records.record(p.get("name") or kind, p.get("arguments") or p.get("input") or p.get("action"))
+                    fallback_tools.setdefault(active_tid, []).append(tool)
+                    if p.get("call_id"):
+                        pending_calls[str(p["call_id"])] = tool
+                    continue
+                if kind in ("function_call_output", "custom_tool_call_output"):
+                    tool = pending_calls.pop(str(p.get("call_id") or ""), None)
+                    if tool is not None:
+                        output = p.get("output")
+                        tool["result"] = tool_records.record("", result=output.get("content") if isinstance(output, dict) else output)["result"]
+                    continue
                 role = p.get("role")
                 if role == "user":
                     text = content_text(p.get("content"), {"input_text", "text"})
@@ -240,6 +270,10 @@ def parse_codex(path: str) -> dict | None:
             turn["user"] = "\n".join(roles["user"])
         if not turn["assistant"] and not turn["final"] and roles.get("assistant"):
             turn["assistant"].extend(roles["assistant"])
+    for tid, tools in fallback_tools.items():
+        turn = by_id.get(tid)
+        if turn is not None and not turn["tools"]:
+            turn["tools"].extend(tools)
 
     turns = []
     for tid in order:
@@ -322,8 +356,8 @@ def parse_cursor(path: str) -> dict | None:
             cur["assistant"].extend(t for t in texts if t)
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
-                    cur["tools"].append({"name": str(b.get("name") or "tool"),
-                                         "summary": truncate(json.dumps(b.get("input") or {}, ensure_ascii=False), 300)})
+                    # Cursor transcripts record calls but not their outputs.
+                    cur["tools"].append(tool_records.record(b.get("name"), b.get("input")))
     if not turns:
         return None
     return {"session": Path(path).stem, "cwd": cwd or _cursor_fallback_cwd(path), "turns": turns, "mtime": mtime}

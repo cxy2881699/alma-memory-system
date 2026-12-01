@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -26,7 +27,7 @@ SYSTEM_AUTHOR = "memory-hub"
 # Created identically by every fresh install; the remote copy always wins when joining.
 SCAFFOLD_FILES = {"README.md", ".gitignore", "schema/version.json"}
 PRIVATE_DIRS = ("private_events", "private_memories", "private_revisions", "private_commits", "private_deprecations",
-                "private_entities", "private_episodes", "private_relations")
+                "private_entities", "private_episodes", "private_relations", "private_blobs")
 
 
 class WriteLock:
@@ -119,7 +120,7 @@ class GitMemoryRepository:
     def initialize(self, remote: str | None = None) -> None:
         with self._lock:
             for directory in ("events", "memories", "revisions", "entities", "episodes", "relations", "commits", "agents",
-                              "projects", "deprecations/events", "schema"):
+                              "projects", "deprecations/events", "schema", "blobs"):
                 (self.root / directory).mkdir(parents=True, exist_ok=True)
             self._write_if_missing(self.root / "schema/version.json", {"format": "agent-memory", "version": "0.3", "updated_at": iso_now()})
             self._write_if_missing(
@@ -328,6 +329,55 @@ class GitMemoryRepository:
     def put_event(self, event: SourceEvent) -> None:
         event.with_hash()
         self._atomic_json(self._event_path(event), event)
+
+    # ------------------------------------------------------------------ tool output blobs
+    # A long tool output lives in its own compressed file so a turn's JSON stays small to diff and index.
+    def _blob_path(self, digest: str, private: bool) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"invalid blob id: {digest!r}")
+        return self.root / ("private_blobs" if private else "blobs") / digest[:2] / f"{digest}.zst"
+
+    def put_blob(self, text: str, private: bool) -> str:
+        import zstandard
+
+        data = text.encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        path = self._blob_path(digest, private)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(zstandard.ZstdCompressor(level=10).compress(data))
+            os.replace(tmp, path)
+        return digest
+
+    def get_blob(self, digest: str) -> str | None:
+        import zstandard
+
+        for private in (False, True):
+            path = self._blob_path(digest, private)
+            if path.exists():
+                return zstandard.ZstdDecompressor().decompress(path.read_bytes()).decode("utf-8")
+        return None
+
+    def offload_tool_results(self, event: SourceEvent, threshold_bytes: int) -> None:
+        """Move tool outputs larger than the threshold into blobs; the event keeps their id and length."""
+        tools = []
+        for tool in event.tools:
+            result = tool.get("result")
+            if isinstance(result, str) and len(result.encode("utf-8")) > threshold_bytes:
+                digest = self.put_blob(result, private=event.privacy_mode == "local_only")
+                tool = {**{k: v for k, v in tool.items() if k != "result"}, "result_blob": digest, "result_chars": len(result)}
+            tools.append(tool)
+        event.tools = tools
+
+    def resolved_tools(self, event: SourceEvent) -> list[dict]:
+        """The event's tools with blob-stored outputs read back; a missing blob reads as empty."""
+        resolved = []
+        for tool in event.tools:
+            if tool.get("result_blob"):
+                tool = {**tool, "result": self.get_blob(str(tool["result_blob"])) or ""}
+            resolved.append(tool)
+        return resolved
 
     def get_event(self, event_id: str, revision: int | None = None) -> SourceEvent | None:
         safe = _safe(event_id)

@@ -136,8 +136,11 @@ export default function almaMemoryExtension(pi: ExtensionAPI): void {
         (tr as Record<string, unknown>).name ?? "tool");
       const input = (tr as Record<string, unknown>).toolInput ??
         (tr as Record<string, unknown>).input ?? {};
-      return { name, summary: JSON.stringify(input).slice(0, 300) };
-    }).slice(0, 40);
+      const result = (tr as Record<string, unknown>).content ??
+        (tr as Record<string, unknown>).result ?? (tr as Record<string, unknown>).output ?? "";
+      // The Hub keeps only what locates the call, plus the complete result.
+      return { name, arguments: input, result, error: Boolean((tr as Record<string, unknown>).isError) };
+    });
 
     const sessionId = ctx.sessionManager.sessionId ?? "unknown";
     const nativeTurnId = createHash("sha256")
@@ -152,8 +155,8 @@ export default function almaMemoryExtension(pi: ExtensionAPI): void {
         native_turn_id: nativeTurnId,
         turn_index: event.turnIndex,
         occurred_at: Date.now() / 1000,
-        user_text: userText.slice(0, 32000),
-        assistant_text: assistantText.slice(0, 32000),
+        user_text: userText,
+        assistant_text: assistantText,
         tools,
       }],
     };

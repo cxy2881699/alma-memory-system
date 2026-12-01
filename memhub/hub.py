@@ -19,6 +19,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 
 from .attach import (NO_CONTEXT_TYPES, RAW_CHARS, AttachPolicy, episode_attachment, history_line, raw_attachment,
                      superseded_line)
+from . import tools as tool_records
 from .cognitive import Cognition, CognitiveError
 from .defaults import HUB_URL
 from .embeddings import Embedder, EmbeddingStore
@@ -746,8 +747,10 @@ class MemoryHub:
             native_event_id=native, turn_index=int(turn.get("turn_index", index)), device_id=self.device_id,
             space=project.space if project else "user/shared", project_id=project.project_id if project else "", cwd=cwd or "",
             privacy_mode=self.projects.privacy(cwd), embedding_policy=self.projects.embedding_policy(cwd),
-            occurred_at=occurred, user_text=truncate(str(turn.get("user") or turn.get("user_text") or ""), 32000),
-            assistant_text=truncate(str(assistant or ""), 32000), tools=list(turn.get("tools") or [])[:40],
+            # The raw turn is evidence and the basis for re-extraction later: nothing is cut here.
+            occurred_at=occurred, user_text=str(turn.get("user") or turn.get("user_text") or ""),
+            assistant_text=str(assistant or ""),
+            tools=[t for t in (tool_records.normalize(x) for x in turn.get("tools") or []) if t is not None],
         )
 
     def _record_capture_health(self, agent_id: str, path: str, result: str) -> None:

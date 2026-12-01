@@ -4,9 +4,11 @@
 
 - `NOW`：当前时间。
 - `PROJECT`：本轮所在的项目名称；为空表示不在任何项目里。
-- `CONTEXT`：上一轮对话的摘要，只用于理解指代，不能作为证据。
-- `TURN`：本轮对话，包含 `user`（用户原话）、`assistant`（Agent 的回复）、`tools`（工具调用摘要）。
-- `KNOWN_MEMORIES`：与本轮相关的已有记忆，每条有 `id`、`type`、`content`、`conditions`、`status`。带 `just_shown: true` 的，是 Agent 回答本轮和上一轮时刚从记忆里拿到的内容。
+- `CONTEXT`：同一会话里本轮之前的几轮，按时间从早到晚排列，`turn` 为 -1 的是紧挨着本轮的上一轮。每轮有完整的 `user`（用户原话）；`assistant` 太长时只保留开头和结尾，中间用"【中间省略 N 字】"标出；上一轮还有工具名和要点，更早的只有工具名。用户的短回复（"按第二个方案来""1、可以 2、直接运行"）通常是在回应上一轮助手提出的选项，要对照 `CONTEXT` 弄清它指什么，再把它写成独立可读的记忆。`CONTEXT` 只用于理解，**不能作为证据**。
+- `TURN`：本轮对话，包含 `user`（用户原话）、`assistant`（Agent 的回复）、`tools`（每个工具的 `name`、操作对象 `target`、要点 `highlights`、返回内容 `result`）。
+  - 带 `user_note` 时，表示用户本轮没有新内容（例如只说了"继续"）：不要把"继续"本身记下来，记忆只能来自助手回复、工具结果，或者用户在 `CONTEXT` 里已经说过、本轮被落实的事。
+  - 带 `segment`（例如 "2/3"）时，本轮太长被分成几段，你看到的是其中一段，`user` 每段都完整给出。只抽取这一段里新出现的内容；`EARLIER_SEGMENTS` 是前几段已经抽出的记忆，不要重复。
+- `KNOWN_MEMORIES`：与本轮相关的已有记忆，每条有 `id`、`type`、`content`、`conditions`、`status`、`via`（为什么给你：`just_shown` 刚注入给 Agent、`search` 检索命中、`entity`/`category`/`episode` 通过同一实体、类别或经历关联到）。带 `just_shown: true` 的，是 Agent 回答本轮和上一轮时刚从记忆里拿到的内容。
 - `KNOWN_ENTITIES`：本轮提到的已有实体（人、项目、模块、工具等），每个有 `name`、`type`、`aliases`。
 - `KNOWN_CATEGORIES`：库里已有的类别名。给记忆归类时优先用这里的写法。
 - `KNOWN_EPISODES`：同一项目里正在进行的经历（一件跨越多轮对话的事），每个有 `id`、`title`、`goal`、`status`、`recent_steps`。

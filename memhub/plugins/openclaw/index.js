@@ -116,13 +116,25 @@ export default {
       if (!user) return;
       const assistant = [];
       const tools = [];
+      const calls = new Map();
       for (const m of messages.slice(lastUser + 1)) {
+        if (m?.role === "toolResult" || m?.role === "tool") {
+          // Results arrive as their own messages, paired with the call by id.
+          const call = calls.get(String(m.toolCallId || m.tool_call_id || ""));
+          if (call) {
+            call.result = textOf(m.content);
+            if (m.isError) call.error = true;
+          }
+          continue;
+        }
         if (m?.role !== "assistant") continue;
         const t = clean(textOf(m.content));
         if (t) assistant.push(t);
         for (const b of Array.isArray(m.content) ? m.content : []) {
           if (b && (b.type === "toolCall" || b.type === "tool_use")) {
-            tools.push({ name: String(b.name || "tool"), summary: JSON.stringify(b.arguments || b.input || {}).slice(0, 300) });
+            const call = { name: String(b.name || "tool"), arguments: b.arguments || b.input || {}, result: "" };
+            tools.push(call);
+            if (b.id) calls.set(String(b.id), call);
           }
         }
       }
@@ -136,9 +148,9 @@ export default {
           native_turn_id: createHash("sha256").update(`${session}|${nativeTurn}`).digest("hex").slice(0, 24),
           turn_index: turnIndex,
           occurred_at: Date.now() / 1000,
-          user_text: user.slice(0, 32000),
-          assistant_text: assistant.join("\n").slice(0, 32000),
-          tools: tools.slice(0, 40),
+          user_text: user,
+          assistant_text: assistant.join("\n"),
+          tools,
         }],
       };
       try {

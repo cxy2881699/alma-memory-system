@@ -68,9 +68,14 @@ def _latest_turns(events, limit: int) -> list[SourceEvent]:
     return list(out.values())
 
 
-def usable_previous(event: SourceEvent, candidates: Iterable[SourceEvent]) -> SourceEvent | None:
-    """The newest earlier turn that may serve as extraction context for `event`."""
+def usable_context(event: SourceEvent, candidates: Iterable[SourceEvent], limit: int) -> list[SourceEvent]:
+    """Earlier turns (newest first, one per turn) that may serve as extraction context for `event`."""
+    found: list[SourceEvent] = []
+    seen: set[str] = set()
     for previous in candidates:
+        if previous.event_id in seen:
+            continue  # candidates come newest revision first
+        seen.add(previous.event_id)
         if previous.project_id != event.project_id or previous.space != event.space:
             continue
         if previous.privacy_mode == "incognito":
@@ -79,8 +84,16 @@ def usable_previous(event: SourceEvent, candidates: Iterable[SourceEvent]) -> So
             # A local-only turn must never become context for normal (potentially
             # remote) extraction merely because both turns share a session.
             continue
-        return previous
-    return None
+        found.append(previous)
+        if len(found) >= limit:
+            break
+    return found
+
+
+def usable_previous(event: SourceEvent, candidates: Iterable[SourceEvent]) -> SourceEvent | None:
+    """The newest earlier turn that may serve as extraction context for `event`."""
+    found = usable_context(event, candidates, 1)
+    return found[0] if found else None
 
 
 class LocalIndex:
@@ -537,6 +550,16 @@ class LocalIndex:
                 (event.agent_id, event.session_id, event.turn_index, event.space),
             ).fetchall()
         return usable_previous(event, (SourceEvent.model_validate_json(r["json"]) for r in rows))
+
+    def previous_events(self, event: SourceEvent, limit: int) -> list[SourceEvent]:
+        """Up to `limit` earlier turns of the same session usable as extraction context, newest first."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT json FROM events WHERE agent_id=? AND session_id=? AND turn_index<? AND space=? AND deprecated=0 "
+                "ORDER BY turn_index DESC, revision DESC LIMIT ?",
+                (event.agent_id, event.session_id, event.turn_index, event.space, limit * 4),
+            ).fetchall()
+        return usable_context(event, (SourceEvent.model_validate_json(r["json"]) for r in rows), limit)
 
     def recent_session_events(self, agent_id: str, session_id: str, spaces: list[str], limit: int = 2) -> list[SourceEvent]:
         """The session's latest captured turns the caller may read, newest first."""

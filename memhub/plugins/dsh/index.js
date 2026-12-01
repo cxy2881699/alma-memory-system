@@ -92,7 +92,8 @@ export function apply(ctx, config = {}) {
         turn.assistant.push(...collectText(event.data));
       } else if (type === "tool/call") {
         turn.tools.push({ name: String(event?.data?.name || event?.data?.tool || "tool"),
-                          summary: JSON.stringify(event?.data?.input ?? event?.data?.arguments ?? {}).slice(0, 300) });
+                          arguments: event?.data?.input ?? event?.data?.arguments ?? {},
+                          result: event?.data?.result ?? event?.data?.output ?? "" });
       } else if (type === "turn/end") {
         turns.delete(key);
         const user = turn.user.join("\n").replace(MEMORY_CONTEXT_RE, "").trim();
@@ -105,9 +106,9 @@ export function apply(ctx, config = {}) {
           turns: [{
             native_turn_id: String(event?.data?.turnId ?? event?.id ?? `${Date.now()}-${counter}`),
             occurred_at: Date.now() / 1000,
-            user_text: user.slice(0, 32000),
-            assistant_text: turn.assistant.join("").replace(MEMORY_CONTEXT_RE, "").trim().slice(0, 32000),
-            tools: turn.tools.slice(0, 40),
+            user_text: user,
+            assistant_text: turn.assistant.join("").replace(MEMORY_CONTEXT_RE, "").trim(),
+            tools: turn.tools,
           }],
         });
       }
