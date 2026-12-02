@@ -528,6 +528,37 @@
         </div>
         <div id="provider-form-result" role="status" hidden></div>
       </form>
+      <form id="fallback-form" class="card">
+        <h3>兜底模型（可选）</h3>
+        <p class="help">主模型连续超时、限流（429）或服务不可用时，同一请求改发给兜底模型，让记忆持续被理解。主模型恢复后自动切回。不填则不切换。</p>
+        <div class="grid two">
+          <div class="field">
+            <label for="fallback-purpose">用途</label>
+            <select id="fallback-purpose">
+              <option value="extract">提取</option>
+              <option value="consolidate">整理</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fallback-model">模型</label>
+            <input id="fallback-model" maxlength="200" placeholder="例如：deepseek-v4-1-flash-261017" autocomplete="off">
+          </div>
+        </div>
+        <div class="field">
+          <label for="fallback-url">API Base URL</label>
+          <input id="fallback-url" type="url" placeholder="https://example.com/v1" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="fallback-key">API Key</label>
+          <input id="fallback-key" type="password" placeholder="留空则保留已保存的密钥" autocomplete="new-password" spellcheck="false">
+          <small id="fallback-note">当前未设置兜底模型。</small>
+        </div>
+        <div class="actions">
+          <button class="button primary" type="submit">保存兜底模型</button>
+          <button id="fallback-remove" class="button" type="button">删除兜底</button>
+        </div>
+        <div id="fallback-result" role="status" hidden></div>
+      </form>
       <form id="model-test-form" class="card">
         <h3>测试已保存的配置</h3>
         <p class="help">测试使用 Hub 中已保存的密钥，不会读取或显示密钥内容。请先保存再测试。</p>
@@ -538,6 +569,8 @@
               <option value="extract">提取</option>
               <option value="consolidate">整理</option>
               <option value="embedding">向量</option>
+              <option value="extract:fallback">提取 · 兜底</option>
+              <option value="consolidate:fallback">整理 · 兜底</option>
             </select>
           </div>
           <button class="button" type="submit">测试连接</button>

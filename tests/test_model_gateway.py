@@ -255,3 +255,127 @@ async def test_other_bad_requests_are_not_retried(store):
         with pytest.raises(ModelGatewayHTTPError, match="HTTP 400"):
             await ModelGateway(store, client=client).generate_json("extract", "system", {})
     assert len(calls) == 1
+
+
+def configure_with_fallback(store: RuntimeStore, *, local_main: bool = False, local_backup: bool = False) -> None:
+    store.set_secret("main_key", "sk-main-key-123456789012345")
+    store.set_secret("backup_key", "sk-backup-key-12345678901234")
+    store.set_config("model_providers", [
+        {"id": "main", "base_url": "http://127.0.0.1:9/v1" if local_main else "https://main.example/v1",
+         "model": "main-model", "api_type": "openai", "secret_ref": "main_key"},
+        {"id": "backup", "base_url": "http://127.0.0.1:8/v1" if local_backup else "https://backup.example/v1",
+         "model": "backup-model", "api_type": "openai", "secret_ref": "backup_key"},
+    ])
+    store.set_config("model_purposes", {"extract": {"provider_id": "main", "model": "",
+                                                    "fallback": {"provider_id": "backup", "model": ""}}})
+
+
+def routed(status_by_host: dict[str, int], hits: list[str]):
+    def handler(request):
+        host = request.url.host
+        hits.append(host)
+        status = status_by_host.get(host, 200)
+        if status == 0:
+            raise httpx.ConnectTimeout("timeout")
+        if status != 200:
+            return httpx.Response(status, json={"error": {"message": "nope"}})
+        return chat_response(json.dumps({"from": host}))
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [0, 429, 503])
+async def test_unavailable_main_model_falls_back_with_the_backups_own_key(store, status):
+    configure_with_fallback(store)
+    hits: list[str] = []
+    seen_keys: list[str] = []
+
+    def handler(request):
+        seen_keys.append(request.headers.get("authorization", ""))
+        return routed({"main.example": status}, hits)(request)
+
+    async with mock_client(handler) as client:
+        result = await ModelGateway(store, client=client).generate_json("extract", "s", {})
+    assert result == {"from": "backup.example"}
+    assert hits == ["main.example", "backup.example"]
+    assert seen_keys[-1] == "Bearer sk-backup-key-12345678901234"
+    assert store.db.execute("SELECT COUNT(*) FROM events_log WHERE kind=?", ("model.failover",)).fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401])
+async def test_request_errors_do_not_fall_back(store, status):
+    configure_with_fallback(store)
+    hits: list[str] = []
+    async with mock_client(routed({"main.example": status}, hits)) as client:
+        with pytest.raises(ModelGatewayHTTPError):
+            await ModelGateway(store, client=client).generate_json("extract", "s", {})
+    assert hits == ["main.example"]
+
+
+@pytest.mark.asyncio
+async def test_without_fallback_failures_are_raised_as_before(store):
+    configure_remote(store)
+    async with mock_client(lambda request: httpx.Response(503)) as client:
+        with pytest.raises(ModelGatewayHTTPError, match="HTTP 503"):
+            await ModelGateway(store, client=client).generate_json("extract", "s", {})
+
+
+@pytest.mark.asyncio
+async def test_main_model_is_skipped_after_repeated_outages_and_used_again_once_it_recovers(store, monkeypatch):
+    configure_with_fallback(store)
+    hits: list[str] = []
+    status = {"main.example": 0}
+    async with mock_client(routed(status, hits)) as client:
+        gateway = ModelGateway(store, client=client)
+        for _ in range(3):
+            await gateway.generate_json("extract", "s", {})
+        hits.clear()
+        await gateway.generate_json("extract", "s", {})
+        assert hits == ["backup.example"]  # skipped while cooling down
+        status["main.example"] = 200
+        import memhub.model_gateway as mg
+        monkeypatch.setattr(mg.time, "monotonic", lambda: 1e12)
+        hits.clear()
+        assert await gateway.generate_json("extract", "s", {}) == {"from": "main.example"}
+        assert hits == ["main.example"]
+
+
+@pytest.mark.asyncio
+async def test_a_local_main_model_never_falls_back_to_a_remote_one(store):
+    configure_with_fallback(store, local_main=True)
+    hits: list[str] = []
+    async with mock_client(routed({"127.0.0.1": 503}, hits)) as client:
+        with pytest.raises(ModelGatewayHTTPError):
+            await ModelGateway(store, client=client).generate_json("extract", "s", {})
+    assert hits == ["127.0.0.1"]
+
+
+@pytest.mark.asyncio
+async def test_connection_test_can_target_the_fallback(store):
+    configure_with_fallback(store)
+    hits: list[str] = []
+    async with mock_client(routed({}, hits)) as client:
+        result = await ModelGateway(store, client=client).test_connection("extract", fallback=True)
+    assert result["provider"] == "backup" and hits == ["backup.example"]
+
+
+def test_hub_sets_and_removes_a_fallback_and_route_model_keeps_it(tmp_path):
+    from memhub.hub import MemoryHub
+    hub = MemoryHub(tmp_path / "home", os_home=tmp_path)
+    try:
+        hub.configure_model_provider({"id": "main", "base_url": "https://main.example/v1", "model": "m"}, "sk-a",
+                                     {"extract": {"provider_id": "main", "model": ""}})
+        hub.configure_model_provider({"id": "backup", "base_url": "https://backup.example/v1", "model": "b"}, "sk-b")
+        hub.set_fallback("extract", "backup", "b2")
+        assert hub.model_status()["purposes"]["extract"]["fallback"] == {"provider_id": "backup", "model": "b2"}
+        hub.route_model("extract", "main", "m2")
+        assert hub.model_status()["purposes"]["extract"]["fallback"]["provider_id"] == "backup"
+        with pytest.raises(ValueError):
+            hub.set_fallback("extract", "main", "m2")
+        with pytest.raises(ValueError):
+            hub.set_fallback("embedding", "backup")
+        hub.set_fallback("extract")
+        assert "fallback" not in hub.model_status()["purposes"]["extract"]
+    finally:
+        hub.close()

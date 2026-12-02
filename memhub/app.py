@@ -97,6 +97,14 @@ class PresetRequest(BaseModel):
 
 class ModelTestRequest(BaseModel):
     purpose: str = "extract"
+    fallback: bool = False
+
+
+class FallbackRequest(BaseModel):
+    purpose: str
+    provider_id: str = ""
+    model: str = ""
+    reasoning_effort: str = ""
 
 
 class CorrectionRequest(BaseModel):
@@ -447,7 +455,11 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
     async def test_model(request: ModelTestRequest):
         if request.purpose == "embedding":
             return await asyncio.to_thread(hub.test_embedding)
-        return await hub.gateway.test_connection(request.purpose)
+        return await hub.gateway.test_connection(request.purpose, fallback=request.fallback)
+
+    @app.post("/v1/models/fallback")
+    def set_fallback(request: FallbackRequest):
+        return hub.set_fallback(request.purpose, request.provider_id, request.model, request.reasoning_effort)
 
     @app.post("/v1/backup")
     def backup(request: BackupRequest):

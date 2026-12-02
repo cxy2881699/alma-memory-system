@@ -1440,7 +1440,11 @@ class MemoryHub:
         self.runtime.set_config("model_providers", [p for p in providers if p["id"] != provider["id"]] + [provider])
         if purposes:
             current = self.runtime.get_config("model_purposes", {}) or {}
-            current.update({k: v for k, v in purposes.items() if v and v.get("provider_id")})
+            for name, value in purposes.items():
+                if value and value.get("provider_id"):
+                    # A main-model change from the console does not drop a fallback set separately.
+                    kept = (current.get(name) or {}).get("fallback")
+                    current[name] = {**value, **({"fallback": kept} if kept and "fallback" not in value else {})}
             self.runtime.set_config("model_purposes", current)
         self.runtime.audit("model.configured", {"provider_id": provider["id"], "api_type": provider.get("api_type", "openai")})
         return self.model_status()
@@ -1467,10 +1471,38 @@ class MemoryHub:
             raise ValueError(f"未知用途 {purpose}，可选：{'、'.join(sorted(PURPOSES))}")
         if not any(p["id"] == provider_id for p in self.runtime.get_config("model_providers", []) or []):
             raise ValueError(f"未找到模型提供方 {provider_id}，先用 mem model use / set 配置它")
-        purposes = {**(self.runtime.get_config("model_purposes", {}) or {}),
+        current = self.runtime.get_config("model_purposes", {}) or {}
+        kept = {"fallback": current[purpose]["fallback"]} if (current.get(purpose) or {}).get("fallback") else {}
+        purposes = {**current,
                     purpose: {"provider_id": provider_id, "model": model,
-                              **({"reasoning_effort": reasoning_effort} if reasoning_effort else {})}}
+                              **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}), **kept}}
         self.runtime.set_config("model_purposes", purposes)
+        return self.model_status()
+
+    def set_fallback(self, purpose: str, provider_id: str = "", model: str = "", reasoning_effort: str = "") -> dict[str, Any]:
+        """Give a chat purpose a second provider for while the main one is down; an empty provider removes it."""
+        from .model_gateway import CHAT_PURPOSES
+
+        if purpose not in CHAT_PURPOSES:
+            raise ValueError(f"兜底模型只用于对话类用途：{'、'.join(sorted(CHAT_PURPOSES))}")
+        if reasoning_effort and reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError(f"未知思考程度 {reasoning_effort}，可选：{'、'.join(REASONING_EFFORTS)}")
+        purposes = dict(self.runtime.get_config("model_purposes", {}) or {})
+        if purpose not in purposes and purpose == "consolidate" and "extract" in purposes:
+            purposes[purpose] = {k: v for k, v in purposes["extract"].items() if k != "fallback"}
+        if purpose not in purposes:
+            raise ValueError(f"{purpose} 还没有配置主模型，先配置主模型再添加兜底")
+        entry = {k: v for k, v in purposes[purpose].items() if k != "fallback"}
+        if provider_id:
+            if not any(p["id"] == provider_id for p in self.runtime.get_config("model_providers", []) or []):
+                raise ValueError(f"未找到模型提供方 {provider_id}，先添加它（填写 URL 和 Key）")
+            if provider_id == entry.get("provider_id") and (model or "") == (entry.get("model") or ""):
+                raise ValueError("兜底模型不能和主模型相同")
+            entry["fallback"] = {"provider_id": provider_id, "model": model,
+                                 **({"reasoning_effort": reasoning_effort} if reasoning_effort else {})}
+        purposes[purpose] = entry
+        self.runtime.set_config("model_purposes", purposes)
+        self.runtime.audit("model.fallback", {"purpose": purpose, "provider_id": provider_id})
         return self.model_status()
 
     def use_embedding(self, provider_id: str, model: str) -> dict[str, Any]:

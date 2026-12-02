@@ -68,7 +68,16 @@ class ModelGatewayBudgetError(ModelGatewayError):
 
 
 class ModelGatewayHTTPError(ModelGatewayError):
-    pass
+    """status is the provider's HTTP status, or None when no response came back (timeout, refused)."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def unavailable(self) -> bool:
+        """The provider timed out, was unreachable, rate limited or failing: worth trying the fallback."""
+        return self.status is None or self.status == 429 or self.status >= 500
 
 
 class ModelGatewayResponseError(ModelGatewayError):
@@ -109,13 +118,19 @@ class ProviderConfig(BaseModel):
         return self
 
 
-class PurposeConfig(BaseModel):
+class RouteConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     provider_id: str = Field(min_length=1)
     model: str = ""
     # Sent as-is to providers that support it (e.g. Ark: minimal / low / medium / high; minimal = no thinking).
     reasoning_effort: Literal["minimal", "low", "medium", "high"] | None = None
+
+
+class PurposeConfig(RouteConfig):
+    # Optional second provider, used only while the main one times out, rate limits or is down,
+    # so memories keep being understood. Its own URL, key and model come from that provider.
+    fallback: RouteConfig | None = None
 
 
 class BudgetConfig(BaseModel):
@@ -130,6 +145,7 @@ class _Route:
     provider: ProviderConfig
     model: str
     reasoning_effort: str | None = None
+    fallback: "_Route | None" = None
 
     @property
     def version(self) -> str:
@@ -268,6 +284,20 @@ async def _kill_and_reap(process: asyncio.subprocess.Process) -> None:
     await process.communicate()
 
 
+def _local(provider: ProviderConfig) -> bool:
+    if provider.api_type != "openai":
+        return False
+    parsed = urlsplit(provider.base_url)
+    return (parsed.scheme in {"http", "https"} and not parsed.username and not parsed.password
+            and parsed.hostname in {"127.0.0.1", "localhost", "::1"})
+
+
+# After this many unavailable answers in a row the main provider is skipped for a while, so a long
+# outage does not cost every request a timeout before the fallback is tried.
+FAILOVER_AFTER = 3
+FAILOVER_COOLDOWN_S = 600.0
+
+
 def _without_temperature(body: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in body.items() if k != "temperature"}
 
@@ -288,6 +318,8 @@ class ModelGateway:
         self._budget_lock = asyncio.Lock()
         # (provider id, model) pairs that only accept their default temperature, learned from a 400.
         self._fixed_temperature: frozenset[tuple[str, str]] = frozenset()
+        # provider id -> (unavailable answers in a row, skipped until this monotonic time)
+        self._outages: dict[str, tuple[int, float]] = {}
 
     async def aclose(self) -> None:
         if self._owns_client and self._client is not None:
@@ -344,22 +376,24 @@ class ModelGateway:
             selected = PurposeConfig.model_validate(purposes[purpose])
         except ValidationError as exc:
             raise ModelGatewayConfigError(f"model_purposes.{purpose} is invalid") from exc
-        provider = self._providers().get(selected.provider_id)
+        providers = self._providers()
+        provider = providers.get(selected.provider_id)
         if provider is None:
             raise ModelGatewayConfigError(f"unknown provider for purpose '{purpose}'")
-        return _Route(provider, selected.model or provider.model, selected.reasoning_effort)
+        fallback = None
+        if selected.fallback is not None:
+            backup = providers.get(selected.fallback.provider_id)
+            if backup is None:
+                raise ModelGatewayConfigError(f"unknown fallback provider for purpose '{purpose}'")
+            fallback = _Route(backup, selected.fallback.model or backup.model, selected.fallback.reasoning_effort)
+        return _Route(provider, selected.model or provider.model, selected.reasoning_effort, fallback)
 
     def is_local(self, purpose: str) -> bool:
         """True when the purpose's endpoint is on this machine, so private text never leaves it."""
         try:
-            provider = self._route(purpose).provider
+            return _local(self._route(purpose).provider)
         except ModelGatewayError:
             return False
-        if provider.api_type != "openai":
-            return False
-        parsed = urlsplit(provider.base_url)
-        return (parsed.scheme in {"http", "https"} and not parsed.username and not parsed.password
-                and parsed.hostname in {"127.0.0.1", "localhost", "::1"})
 
     def active_model_version(self, purpose: str) -> str:
         return self._route(purpose).version
@@ -424,7 +458,8 @@ class ModelGateway:
                 safe_body = _without_temperature(safe_body)
                 response = await self._get_client().post(f"{provider.base_url}{path}", headers=headers, json=safe_body)
             if response.is_error:
-                raise ModelGatewayHTTPError(f"provider '{provider.id}' returned HTTP {response.status_code}")
+                raise ModelGatewayHTTPError(f"provider '{provider.id}' returned HTTP {response.status_code}",
+                                            response.status_code)
             data = response.json()
             if not isinstance(data, dict):
                 raise ModelGatewayResponseError("provider returned a non-object response")
@@ -483,9 +518,13 @@ class ModelGateway:
         return text
 
     # ------------------------------------------------------------------ public API
-    async def test_connection(self, purpose: str) -> dict[str, Any]:
+    async def test_connection(self, purpose: str, fallback: bool = False) -> dict[str, Any]:
         purpose = normalize_purpose(purpose)
         route = self._route(purpose)
+        if fallback:
+            if route.fallback is None:
+                raise ModelNotConfigured(f"no fallback model configured for '{purpose}'")
+            route = route.fallback
         if route.provider.api_type == "cli":
             await self._run_cli(purpose, route, "Reply with the single word OK.")
         else:
@@ -495,11 +534,50 @@ class ModelGateway:
             })
         return {"ok": True, "mode": route.provider.api_type, "purpose": purpose, "provider": route.provider.id, "model": route.model}
 
+    def _usable_fallback(self, route: _Route) -> _Route | None:
+        """The fallback, unless it would send text off this machine that the main route keeps on it."""
+        backup = route.fallback
+        if backup is None or (_local(route.provider) and not _local(backup.provider)):
+            return None
+        return backup
+
+    def _skipping(self, provider_id: str) -> bool:
+        failures, until = self._outages.get(provider_id, (0, 0.0))
+        return failures >= FAILOVER_AFTER and time.monotonic() < until
+
+    def _note(self, provider_id: str, ok: bool) -> None:
+        if ok:
+            self._outages.pop(provider_id, None)
+            return
+        failures = self._outages.get(provider_id, (0, 0.0))[0] + 1
+        self._outages[provider_id] = (failures, time.monotonic() + FAILOVER_COOLDOWN_S if failures >= FAILOVER_AFTER else 0.0)
+
     async def generate_json(self, purpose: str, system: str, payload: Any) -> Any:
         purpose = normalize_purpose(purpose)
         if purpose not in CHAT_PURPOSES:
             raise ModelGatewayConfigError("generate_json requires a chat purpose")
         route = self._route(purpose)
+        backup = self._usable_fallback(route)
+        if backup is None:
+            return await self._generate(purpose, route, system, payload)
+        skipped = self._skipping(route.provider.id)
+        if not skipped:
+            try:
+                result = await self._generate(purpose, route, system, payload)
+                self._note(route.provider.id, True)
+                return result
+            except ModelGatewayHTTPError as exc:
+                if not exc.unavailable:
+                    raise
+                self._note(route.provider.id, False)
+                reason = str(exc)
+        else:
+            reason = "main provider skipped after repeated failures"
+        self.store.audit("model.failover", {"purpose": purpose, "from": route.version, "to": backup.version,
+                                            "reason": reason[:200]})
+        return await self._generate(purpose, backup, system, payload)
+
+    async def _generate(self, purpose: str, route: _Route, system: str, payload: Any) -> Any:
         user = json.dumps(redact_data(payload), ensure_ascii=False, default=str)
         if route.provider.api_type == "cli":
             prompt = redact_text(system) + "\n\n# 输入\n\n" + user + "\n\n只输出一个 JSON 对象，不要任何解释。"

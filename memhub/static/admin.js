@@ -1061,6 +1061,54 @@
     }
   }
 
+  function fillFallbackForm() {
+    const purpose = $("fallback-purpose").value;
+    const fallback = ((state.model.purposes || {})[purpose] || {}).fallback || null;
+    const provider = fallback ? (state.model.providers || []).find((p) => p.id === fallback.provider_id) : null;
+    $("fallback-url").value = provider ? provider.base_url || "" : "";
+    $("fallback-model").value = fallback ? fallback.model || (provider && provider.model) || "" : "";
+    $("fallback-key").value = "";
+    $("fallback-note").textContent = fallback
+      ? `已设置兜底：${provider ? provider.name || provider.id : fallback.provider_id}，已保存密钥：${provider && provider.has_key ? "是" : "否"}。`
+      : "当前未设置兜底模型。";
+  }
+
+  async function saveFallback(submit) {
+    const result = $("fallback-result");
+    const purpose = $("fallback-purpose").value;
+    await withBusy(submit, async () => {
+      try {
+        const url = $("fallback-url").value.trim().replace(/\/+$/, "");
+        const model = $("fallback-model").value.trim();
+        if (!url || !model) throw new Error("请填写兜底模型的 API Base URL 和模型");
+        const providerId = `fallback-${purpose}`;
+        const existing = (state.model.providers || []).find((p) => p.id === providerId);
+        const provider = { id: providerId, name: `兜底（${label(purpose)}）`, api_type: "openai", base_url: url, model };
+        if (existing && existing.secret_ref) provider.secret_ref = existing.secret_ref;
+        await api("/v1/models/providers", { method: "POST", body: { provider, api_key: $("fallback-key").value, purposes: {} } });
+        await api("/v1/models/fallback", { method: "POST", body: { purpose, provider_id: providerId, model } });
+        await loadSettings();
+        setNotice(result, "兜底模型已保存。可以在下方选择「兜底」测试连接。", "success");
+      } catch (error) {
+        showError(result, error, "保存失败");
+      }
+    }, "保存中…");
+  }
+
+  async function removeFallback(button) {
+    const result = $("fallback-result");
+    const purpose = $("fallback-purpose").value;
+    await withBusy(button, async () => {
+      try {
+        await api("/v1/models/fallback", { method: "POST", body: { purpose } });
+        await loadSettings();
+        setNotice(result, "已删除兜底模型。", "success");
+      } catch (error) {
+        showError(result, error, "删除失败");
+      }
+    }, "删除中…");
+  }
+
   function fillProviderForm() {
     const provider = selectedProvider();
     $("provider-name").value = provider ? provider.name || "" : "";
@@ -1072,6 +1120,7 @@
       ? `已保存密钥：${provider.has_key ? "是（内容不会回显）" : "否"}。留空不会显示密钥。`
       : "密钥仅提交给本地 Hub，不会回显；无需密钥的兼容服务可留空。";
     renderPurposeRows();
+    fillFallbackForm();
   }
 
   function renderModelMode() {
@@ -1260,11 +1309,11 @@
 
   async function testModel(submit) {
     const result = $("model-test-result");
-    const purpose = $("test-purpose").value;
+    const [purpose, which] = $("test-purpose").value.split(":");
     await withBusy(submit, async () => {
       setNotice(result, "正在测试已保存的配置…", "info");
       try {
-        const data = await api("/v1/models/test", { method: "POST", body: { purpose }, timeout: 90000 });
+        const data = await api("/v1/models/test", { method: "POST", body: { purpose, fallback: which === "fallback" }, timeout: 90000 });
         setNotice(result, `连接成功：${label(purpose)} · ${textValue(data.provider)} · ${textValue(data.model)} · ${label(data.mode)}`, "success");
       } catch (error) {
         showError(result, error, "连接测试失败。请检查该用途的提供方、模型和已保存密钥");
@@ -1412,6 +1461,12 @@
       event.preventDefault();
       void saveProvider(event.currentTarget.querySelector("button[type='submit']"));
     });
+    $("fallback-purpose").addEventListener("change", () => { hideNotice($("fallback-result")); fillFallbackForm(); });
+    $("fallback-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      void saveFallback(event.currentTarget.querySelector("button[type='submit']"));
+    });
+    $("fallback-remove").addEventListener("click", (event) => void removeFallback(event.currentTarget));
     $("preset-form").addEventListener("submit", (event) => {
       event.preventDefault();
       void savePreset(event.currentTarget.querySelector("button[type='submit']"));

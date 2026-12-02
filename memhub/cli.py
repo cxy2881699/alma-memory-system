@@ -377,6 +377,17 @@ def main(argv: list[str] | None = None) -> int:
     custom.add_argument("--name", default="custom")
     test = model_sub.add_parser("test", help="测试 extract / consolidate / rewrite_classify / rewrite_expand / embedding")
     test.add_argument("purpose", nargs="?", default="extract")
+    test.add_argument("--fallback", action="store_true", help="测试兜底模型而不是主模型")
+    fallback = model_sub.add_parser(
+        "fallback", help="给 extract / consolidate 设置兜底模型：主模型超时、429 或不可用时才切换。"
+                         "例如 mem model fallback extract --url https://api.deepseek.com/v1 --key sk-... --model deepseek-chat")
+    fallback.add_argument("purpose", choices=["extract", "consolidate"])
+    fallback.add_argument("--url", default="", help="兜底服务的 OpenAI 兼容地址；与 --provider 二选一")
+    fallback.add_argument("--key", default="")
+    fallback.add_argument("--model", default="")
+    fallback.add_argument("--provider", default="", help="使用已配置的提供方 id")
+    fallback.add_argument("--reasoning-effort", default="", choices=["", "minimal", "low", "medium", "high"])
+    fallback.add_argument("--remove", action="store_true", help="删除这个用途的兜底模型")
     route = model_sub.add_parser("route", help="给某个用途指定已配置提供方的模型，例如 mem model route rewrite_expand ark qwen3-8b-20250429")
     route.add_argument("purpose")
     route.add_argument("provider")
@@ -605,10 +616,24 @@ def run_command(hub: MemoryHub, args) -> int:
             emit(hub.use_embedding(args.provider, args.model), args.json)
         elif args.model_command == "route":
             emit(hub.route_model(args.purpose, args.provider, args.model, args.reasoning_effort), args.json)
+        elif args.model_command == "fallback":
+            if args.remove:
+                emit(hub.set_fallback(args.purpose), args.json)
+            else:
+                provider_id = args.provider
+                if args.url:
+                    if not args.model:
+                        raise SystemExit("使用 --url 时需要同时提供 --model")
+                    provider_id = f"fallback-{args.purpose}"
+                    hub.configure_model_provider({"id": provider_id, "name": f"兜底（{args.purpose}）", "api_type": "openai",
+                                                  "base_url": args.url, "model": args.model}, args.key)
+                if not provider_id:
+                    raise SystemExit("需要 --url 或 --provider")
+                emit(hub.set_fallback(args.purpose, provider_id, args.model, args.reasoning_effort), args.json)
         elif args.purpose == "embedding":
             emit(hub.test_embedding(), args.json)
         else:
-            emit(asyncio.run(hub.gateway.test_connection(args.purpose)), args.json)
+            emit(asyncio.run(hub.gateway.test_connection(args.purpose, fallback=args.fallback)), args.json)
     elif command == "config":
         overrides = hub.runtime.get_config("settings", {}) or {}
         if args.action == "show":
