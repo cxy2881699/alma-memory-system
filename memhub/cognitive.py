@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
+from .drafts import DraftStore, draft_for, CANCELLED
 from .entities import entity_id_for, link, linkable, normalize
-from .index import LocalIndex
+from .index import LocalIndex, processed_keys
 from .model_gateway import ModelGateway, ModelGatewayBudgetError, ModelNotConfigured, load_prompt, redact_data, redact_text
 from .models import (
     ENTITY_TYPES,
@@ -36,6 +37,7 @@ from .models import (
     Memory,
     MemoryRevision,
     MemoryStatus,
+    AGENT_CLAIMS,
     NOT_RECALLED_CLAIMS,
     Relation,
     SourceEvent,
@@ -90,6 +92,11 @@ OP_LABELS = {"add": "新增", "update": "更新", "support": "确认", "supersed
              "merge": "合并", "insight": "提炼", "expire": "过期", "keep": "保留", "episode": "经历", "relation": "关系"}
 
 
+def _proposal_target(memory: Memory) -> str:
+    """The formal memory a new statement proposes to replace or contest, if any."""
+    return next((r.target_id for r in memory.relations if r.type in ("supersedes", "contradicts")), "")
+
+
 class CognitiveError(RuntimeError):
     pass
 
@@ -116,8 +123,10 @@ def _locked(method):
 class Changes:
     """Memories touched by one cognitive commit, keyed by id, with the reason for each."""
 
-    def __init__(self, repository: GitMemoryRepository):
+    def __init__(self, repository: GitMemoryRepository, drafts: DraftStore | None = None):
         self.repository = repository
+        # With drafts on, a memory proposed earlier today is the current state the next turn builds on.
+        self.drafts = drafts
         self.items: dict[str, tuple[Memory, str]] = {}
         self.base_revisions: dict[str, int | None] = {}
         self.summary: Counter[str] = Counter()
@@ -129,7 +138,10 @@ class Changes:
     def current(self, memory_id: str, fallback: Memory | None = None) -> Memory | None:
         if memory_id in self.items:
             return self.items[memory_id][0]
-        return self.repository.get_memory(memory_id) or fallback
+        found = self.repository.get_memory(memory_id)
+        if found is None and self.drafts is not None:
+            found = self.drafts.memory(memory_id)
+        return found or fallback
 
     def put(self, memory: Memory, reason: str) -> None:
         if memory.id not in self.base_revisions:
@@ -155,6 +167,11 @@ class Cognition:
         # Set by the Hub when vector recall is available; both return a VectorQuery or None.
         self.vector_for_text = None
         self.vector_for_memory = None
+        # Set by the Hub. With drafts on, changes wait in drafts.db for the night instead of going to Git.
+        self.drafts: DraftStore | None = None
+
+    def drafting(self) -> bool:
+        return self.drafts is not None and bool(self.runtime.settings()["drafts"]["enabled"])
 
     # ================================================================== capture
     def ingest_many(self, events: list[SourceEvent], author: str, commit: bool = True) -> list[EventReceipt]:
@@ -265,6 +282,9 @@ class Cognition:
             return None
         model_version = self.gateway.active_model_version("extract")
         commit_id = stable_id("cog", event.key, POLICY_VERSION, model_version)
+        if self.drafting() and self.drafts.has_batch(commit_id):
+            self.index.mark_event_processed(event.key)
+            return None
         existing = self.repository.get_commit(commit_id)
         if existing:
             self._reindex(existing.memory_ids)
@@ -287,6 +307,8 @@ class Cognition:
         chosen = known_memories.select(
             self.recaller, self.index, query, spaces, Gate.from_settings(settings["recall"]), vector, linked_ids,
             self._just_shown(event, spaces, {}), episodes, self.repository.get_memory, int(es["known_chars"]))
+        if self.drafting():
+            chosen = known_memories.with_drafts(chosen, self.drafts, query, spaces, int(es["known_drafts"]))
         known = {memory_id: memory for memory_id, (memory, _) in chosen.items()}
         project = self.repository.get_project(event.project_id) if event.project_id else None
         payload = {
@@ -339,10 +361,14 @@ class Cognition:
         until = (event.occurred_at + JUST_SHOWN_GRACE).isoformat()
         shown: dict[str, Memory] = {}
         for memory_id in self.runtime.delivered_before(event.agent_id, event.session_id, until):
-            if memory_id in known or not memory_id.startswith("mem_"):
+            if memory_id.startswith("draft_") and self.drafting():
+                draft = self.drafts.get(memory_id)
+                memory = draft.memory if draft is not None and not draft.night_id else None
+            elif memory_id.startswith("mem_") and memory_id not in known:
+                memory = self.repository.get_memory(memory_id)
+            else:
                 continue
-            memory = self.repository.get_memory(memory_id)
-            if memory is not None and memory.status in RECALLABLE and memory.space in spaces:
+            if memory is not None and memory.id not in known and memory.status in RECALLABLE and memory.space in spaces:
                 shown[memory.id] = memory
         return shown
 
@@ -410,7 +436,7 @@ class Cognition:
     def _apply_extraction(self, event: SourceEvent, proposals: list[Any], known: dict[str, Memory],
                           model_version: str, commit_id: str | None, extra: dict,
                           max_proposals: int = MAX_PROPOSALS) -> CognitiveCommit:
-        changes = Changes(self.repository)
+        changes = Changes(self.repository, self.drafts if self.drafting() else None)
         for proposal in proposals[:max_proposals]:
             if not isinstance(proposal, dict):
                 continue
@@ -430,7 +456,7 @@ class Cognition:
             claim = self._validated_claim(proposal, content, evidence, event, memory_type)
             if claim is None:
                 continue
-            if epistemic == Epistemic.inferred and claim in NOT_RECALLED_CLAIMS:
+            if epistemic == Epistemic.inferred and claim in AGENT_CLAIMS:
                 continue
             target_id = proposal.get("target_id")
             target = changes.current(target_id, known[target_id]) if isinstance(target_id, str) and target_id in known else None
@@ -492,7 +518,7 @@ class Cognition:
             changes.put(memory, op)
         self._apply_relations(event, extra.get("relations"), changes)
         self._apply_episode(event, extra.get("episode"), changes)
-        return self._commit(
+        return self._save(
             changes, kind="extract", actor=event.agent_id, event_refs=[event.key], commit_id=commit_id,
             model_version=model_version, sync_remote=event.privacy_mode == "normal",
         )[0]
@@ -679,6 +705,51 @@ class Cognition:
             return self._commit_locked(changes, kind, actor, list(event_refs), commit_id, model_version, sync_remote,
                                        reason, touch)
 
+    def _save(self, changes: Changes, *, kind: str, actor: str, event_refs: Iterable[str] = (),
+              commit_id: str | None = None, model_version: str = "", sync_remote: bool = True,
+              reason: str = "") -> tuple[CognitiveCommit, list[MemoryRevision]]:
+        """Daytime changes: drafts for the night when drafts are on, otherwise a commit as before."""
+        if not self.drafting():
+            return self._commit(changes, kind=kind, actor=actor, event_refs=event_refs, commit_id=commit_id,
+                                model_version=model_version, sync_remote=sync_remote, reason=reason)
+        return self._stage(changes, kind, actor, list(event_refs), commit_id, model_version, sync_remote, reason)
+
+    def _stage(self, changes: Changes, kind: str, actor: str, event_refs: list[str], commit_id: str | None,
+               model_version: str, sync_remote: bool, reason: str) -> tuple[CognitiveCommit, list[MemoryRevision]]:
+        """Write the proposed changes to drafts.db; formal memories, Git and the index stay as they are."""
+        batch = commit_id or stable_id("batch", kind, actor, iso_now(), *sorted(changes.items))
+        drafts, revisions = [], []
+        for memory, why in changes.items.values():
+            current = self.repository.get_memory(memory.id)
+            target = memory.id if current else _proposal_target(memory)
+            draft = draft_for(batch, "memory", why, memory.id, memory.model_dump(mode="json"), target_id=target,
+                              base_revision=current.revision if current else None, event_refs=event_refs,
+                              agent_id=actor, space=memory.space, reason=reason)
+            drafts.append(draft)
+            revisions.append(MemoryRevision(
+                id=draft.id, memory_id=memory.id, revision=current.revision if current else 1,
+                base_revision=current.revision if current else None,
+                reason=f"待夜间确认：{reason or OP_LABELS.get(why, why)}", memory=memory, actor=actor))
+        docs = [("episode", changes.episodes), ("relation", changes.relations)]
+        if changes:
+            docs.insert(0, ("entity", changes.entities))
+        for doc_kind, items in docs:
+            for doc in items.values():
+                drafts.append(draft_for(batch, doc_kind, "put", doc.id, doc.model_dump(mode="json"),
+                                        event_refs=event_refs, agent_id=actor, space=doc.space))
+        self.drafts.add(drafts, turn_keys=event_refs, batch_id=batch)
+        for key in event_refs:
+            # Extracted into drafts: the raw-turn route no longer offers it, and it is not extracted again.
+            self.index.mark_event_processed(key)
+        summary = dict(changes.summary)
+        if drafts:
+            self.runtime.audit("drafts.staged", {"batch": batch, "kind": kind, "summary": summary, "actor": actor})
+        commit = CognitiveCommit(id=batch, kind=kind, event_refs=event_refs, memory_ids=list(changes.items),
+                                 revision_ids=[r.id for r in revisions], episode_ids=list(changes.episodes),
+                                 relation_ids=list(changes.relations), summary=summary, actor=actor,
+                                 model_version=model_version, sync_remote=sync_remote)
+        return commit, revisions
+
     def _relocate_memory_storage(self, current: Memory, updated: Memory) -> None:
         """Move current/revision JSON together when repository privacy paths change."""
         if current.sync_remote == updated.sync_remote:
@@ -803,7 +874,14 @@ class Cognition:
             occurred_at=utcnow(), user_text=content, kind="explicit",
             privacy_mode="normal" if sync_remote else "local_only", embedding_policy=embedding_policy,
         )
-        self.ingest_many([event], author=agent_id, commit=False)
+        # The user's own words are evidence; with drafts on they go to Git now and the memory waits for the night.
+        self.ingest_many([event], author=agent_id, commit=self.drafting())
+        return self._save(self._remember_changes(event, memory_type), kind="explicit", actor=agent_id,
+                          event_refs=[event.key], sync_remote=sync_remote)[0]
+
+    def _remember_changes(self, event: SourceEvent, memory_type: str = "fact") -> Changes:
+        content, space, sync_remote = event.user_text, event.space, event.privacy_mode == "normal"
+        agent_id, project_id, embedding_policy = event.agent_id, event.project_id, event.embedding_policy
         changes = Changes(self.repository)
         evidence = [Evidence(event_id=event.event_id, revision=event.revision, role="user", quote=content[:400])]
         memory_id = memory_id_for(space, content)
@@ -823,8 +901,36 @@ class Cognition:
             if existing is not None:
                 memory.created_at = existing.created_at
             changes.put(memory, "explicit")
-        return self._commit(changes, kind="explicit", actor=agent_id, event_refs=[event.key],
-                            sync_remote=sync_remote)[0]
+        return changes
+
+    @_locked
+    def recover_drafts(self) -> dict[str, int]:
+        """After drafts.db is lost: stage again every turn no cognitive commit and no draft accounts for.
+
+        Conversation turns are extracted again; an explicit "remember" is rebuilt from its own words.
+        Corrections and forgets made since the last night leave no turn in Git and cannot be recovered."""
+        if not self.drafting():
+            return {"extract": 0, "explicit": 0}
+        handled = processed_keys(self.repository) | self.drafts.turn_keys()
+        gone = self._deprecated_events()
+        latest: dict[str, SourceEvent] = {}
+        for event in self.repository.list_events():
+            latest[event.event_id] = event  # sorted oldest first; the last revision wins
+        counts = {"extract": 0, "explicit": 0}
+        for event in latest.values():
+            if event.key in handled or event.event_id in gone:
+                continue
+            if event.kind == "explicit":
+                self._stage(self._remember_changes(event), "explicit", event.agent_id, [event.key], None, "",
+                            event.privacy_mode == "normal", "从原始记录恢复")
+                counts["explicit"] += 1
+            else:
+                # A distinct payload: the finished job for this turn would otherwise swallow the new one.
+                self.runtime.enqueue("extract", {"event_id": event.event_id, "revision": event.revision,
+                                                 "recover": iso_now()})
+                counts["extract"] += 1
+        self.runtime.audit("drafts.recovered", counts)
+        return counts
 
     # ================================================================== corrections
     @_locked
@@ -847,7 +953,7 @@ class Cognition:
             updated.status_reason = reason
         changes = Changes(self.repository)
         changes.put(updated, "revise")
-        _, revisions = self._commit(changes, kind="revise", actor=actor, reason=reason)
+        _, revisions = self._save(changes, kind="revise", actor=actor, reason=reason)
         return revisions[0]
 
     @_locked
@@ -860,7 +966,7 @@ class Cognition:
         deprecated.status, deprecated.status_reason = MemoryStatus.deprecated, reason
         changes.put(deprecated, "deprecate")
         self._cascade(changes, [memory_id])
-        return self._commit(changes, kind="revise", actor=actor, reason=reason)[1]
+        return self._save(changes, kind="revise", actor=actor, reason=reason)[1]
 
     @_locked
     def deprecate_event(self, event_id: str, actor: str, reason: str = "来源对话被弃用") -> list[MemoryRevision]:
@@ -869,6 +975,9 @@ class Cognition:
             raise CognitiveError(f"Event not found: {event_id}")
         self._put_event_deprecation(event, reason, actor)
         self.index.mark_event_deprecated(event_id)
+        if self.drafts is not None:
+            # Forgetting a turn is about the raw words themselves: it takes effect now, drafts from it included.
+            self.drafts.cancel_from_event(event_id)
         gone = self._deprecated_events()
         changes = Changes(self.repository)
         fully: list[str] = []
@@ -929,6 +1038,14 @@ class Cognition:
 
     @_locked
     def undo(self, memory_id: str, actor: str) -> MemoryRevision:
+        if self.drafting() and (withdrawn := self.drafts.cancel_user_drafts(memory_id)):
+            # Today's own correction is taken back before the night sees it; nothing formal changed.
+            self.runtime.audit("drafts.withdrawn", {"memory_id": memory_id, "drafts": [d.id for d in withdrawn],
+                                                    "actor": actor})
+            current = self.repository.get_memory(memory_id) or withdrawn[-1].memory
+            return MemoryRevision(id=withdrawn[-1].id, memory_id=memory_id, revision=current.revision,
+                                  base_revision=current.revision, reason="撤销今天尚未确认的修改", memory=current,
+                                  actor=actor)
         revisions = self.repository.list_revisions(memory_id)
         if len(revisions) < 2:
             raise CognitiveError("No previous revision to restore")
@@ -936,7 +1053,7 @@ class Cognition:
         restored.status_reason = f"撤销第 {revisions[-1].revision} 版的修改"
         changes = Changes(self.repository)
         changes.put(restored, "undo")
-        return self._commit(changes, kind="revise", actor=actor, reason=restored.status_reason)[1][0]
+        return self._save(changes, kind="revise", actor=actor, reason=restored.status_reason)[1][0]
 
     # ================================================================== consolidation ("sleep")
     async def consolidate(self, actor: str | None = None) -> dict[str, Any]:
@@ -950,7 +1067,7 @@ class Cognition:
         recent += self.index.memories_updated_since("", [MemoryStatus.review.value])
         by_space: dict[tuple[str, bool], dict[str, Memory]] = {}
         for memory in recent:
-            if memory.claim in NOT_RECALLED_CLAIMS:
+            if memory.claim in AGENT_CLAIMS:
                 # Activity records must not come back into recall as insights.
                 continue
             if not local_model and not memory.sync_remote:
@@ -1095,3 +1212,91 @@ class Cognition:
             else:
                 updated.status, updated.status_reason = MemoryStatus.active, truncate(str(review.get("reason") or "复核后保留"), 200)
                 changes.put(updated, "keep")
+    async def nightly_understanding(self, actor: str | None = None, dry_run: bool = False) -> dict[str, Any]:
+        """The night settles or cancels today's drafts based on model understanding and broader context."""
+        actor = actor or self.system_author
+        if not self.drafting():
+            return {"status": "skipped", "reason": "drafts_off"}
+        if not self.gateway.configured("night"):
+            return {"status": "skipped", "reason": "no_model"}
+        pending = self.drafts.pending(kind="memory")
+        if not pending:
+            return {"status": "ok", "settled": 0, "cancelled": 0, "spaces": []}
+        by_space: dict[str, list[Draft]] = {}
+        for draft in pending:
+            by_space.setdefault(draft.space, []).append(draft)
+        counts = {"settled": 0, "cancelled": 0}
+        spaces_done = []
+        night_id = stable_id("night", datetime.now().date().isoformat())
+        for space, drafts in by_space.items():
+            project = self.repository.get_project(space.removeprefix("project/")) if space.startswith("project/") else None
+            memories = {m.id: m for m in self.repository.list_memories() if m.space == space and m.status in RECALLABLE}
+            for draft in drafts:
+                if draft.target_id and draft.target_id.startswith("mem_"):
+                    memories.setdefault(draft.target_id, self.repository.get_memory(draft.target_id))
+            payload = {
+                "NOW": datetime.now().astimezone().isoformat(timespec="minutes"),
+                "PROJECT": project.name if project else "",
+                "DRAFTS": [
+                    {"id": d.id, "op": d.op, "type": d.payload.get("type"), "content": d.payload.get("content"),
+                     "conditions": d.payload.get("conditions", ""), "target": d.target_id,
+                     "from": d.payload.get("kind") or "extract", "reason": d.reason,
+                     "evidence_count": len(d.payload.get("evidence") or [])}
+                    for d in drafts[:60]
+                ],
+                "KNOWN_MEMORIES": [
+                    {"id": m.id, "type": m.type, "content": m.content, "conditions": m.conditions,
+                     "status": m.status.value, "updated": m.updated_at.date().isoformat()}
+                    for m in list(memories.values())[:80]
+                ],
+            }
+            result = await self.gateway.generate_json("night", load_prompt("night", self.home), payload)
+            if not isinstance(result, dict) or not isinstance(result.get("decisions"), list):
+                continue
+            settled, cancelled = [], []
+            for decision in result["decisions"]:
+                if not isinstance(decision, dict) or decision.get("id") not in {d.id for d in drafts}:
+                    continue
+                if decision.get("decision") == "settle":
+                    settled.append(decision["id"])
+                elif decision.get("decision") == "cancel":
+                    cancelled.append((decision["id"], decision.get("reason", "夜间理解取消")))
+            if dry_run:
+                counts["settled"] += len(settled)
+                counts["cancelled"] += len(cancelled)
+                spaces_done.append(space)
+                continue
+            settled_drafts = [d for d in drafts if d.id in settled]
+            self._commit_drafts(settled_drafts, night_id, actor)
+            cancelled_ids = [draft_id for draft_id, _ in cancelled]
+            self.drafts.settle(cancelled_ids, CANCELLED)
+            counts["settled"] += len(settled)
+            counts["cancelled"] += len(cancelled)
+            spaces_done.append(space)
+        self.runtime.set_config("last_night_at", iso_now())
+        self.runtime.audit("night.understanding", {"night_id": night_id, **counts, "spaces": spaces_done})
+        return {"status": "ok", **counts, "spaces": spaces_done, "night_id": night_id}
+
+    def _commit_drafts(self, drafts: list[Draft], night_id: str, actor: str) -> CognitiveCommit | None:
+        """Turn settled drafts into a cognitive commit, then mark them settled in drafts.db."""
+        if not drafts:
+            return None
+        changes = Changes(self.repository)
+        for draft in drafts:
+            if draft.kind != "memory" or draft.payload.get("id") is None:
+                continue
+            memory = Memory.model_validate(draft.payload)
+            current = self.repository.get_memory(memory.id)
+            if current is not None and draft.base_revision is not None and current.revision != draft.base_revision:
+                # Someone else changed it since this draft was made; skip to avoid conflict.
+                continue
+            changes.put(memory, draft.op)
+        if not changes:
+            return None
+        commit, _ = self._commit(changes, kind="night", actor=actor,
+                                 event_refs=list(dict.fromkeys(ref for d in drafts for ref in d.event_refs)),
+                                 commit_id=night_id, reason=f"夜间确认 {datetime.now().date().isoformat()}")
+        turn_keys = list(dict.fromkeys(ref for d in drafts for ref in d.event_refs))
+        self.drafts.settle([d.id for d in drafts], night_id, turn_keys)
+        return commit
+

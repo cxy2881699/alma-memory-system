@@ -27,12 +27,15 @@ from .graph import GraphIndex
 from .index import LocalIndex
 from .model_gateway import PRESETS, PURPOSES, REASONING_EFFORTS, ModelGateway
 from .neo4jd import Neo4jRuntime
-from .models import (RECALLABLE, AgentProfile, EventReceipt, Memory, MemoryStatus, SourceEvent, iso_now, stable_id,
+from .models import (NOT_RECALLED_CLAIMS, RECALLABLE, AgentProfile, EventReceipt, Memory, MemoryStatus, SourceEvent, iso_now, stable_id,
                      utcnow)
 from .projects import ProjectRegistry
 from .query_rewrite import rewrite_queries, should_rewrite
-from .recall import (Gate, Hit, Recaller, VectorQuery, episode_line, evidence_block, fit, fit_blocks, is_deep, memory_line,
-                     raw_line, relation_line, rewrite_weights, rrf_merge, wrap)
+from .drafts import DraftStore
+from .entities import link, normalize
+from .recall import (Gate, Hit, Recaller, TopicFocus, VectorQuery, correction_line, draft_line, episode_line, evidence_block,
+                     fit, fit_blocks, is_deep, memory_line, raw_line, relation_line, rewrite_weights, rrf_merge, wrap)
+from .understood_routes import NARROW_CATEGORY_MEMORIES, mentioned
 from .repository import GitMemoryRepository, SyncConflict, public_remote
 from .runtime import RuntimeStore
 from .text import is_historical, relevance, strip_memory_context, terms, truncate
@@ -87,6 +90,9 @@ class MemoryHub:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.cognition.vector_for_text = self._vector_for_text
         self.cognition.vector_for_memory = self._vector_for_memory
+        # Not in index.db: the index is rebuilt from Git, and drafts are not in Git.
+        self.drafts = DraftStore(self.home / "drafts.db")
+        self.cognition.drafts = self.drafts
 
     def _open_index(self) -> LocalIndex | GraphIndex:
         """Neo4j is the working store; the embedded index only keeps the Hub usable while Neo4j is down."""
@@ -461,6 +467,7 @@ class MemoryHub:
         self._late_pool.shutdown(wait=False, cancel_futures=True)
         self.embedder.close()
         self.vectors.close()
+        self.drafts.close()
         self.index.close()
         self.runtime.close()
 
@@ -533,6 +540,37 @@ class MemoryHub:
     def _project(self, cwd: str):
         return self.projects.resolve(cwd) if cwd else None
 
+    def _topic_focus(self, agent_id: str, session_id: str, spaces: list[str], cwd: str, project,
+                     gate: Gate) -> TopicFocus:
+        """Subfolder path and recent-turn narrow entities/categories to disambiguate shared workspaces."""
+        subpath_terms: set[str] = set()
+        if cwd and project is not None:
+            try:
+                resolved = str(Path(cwd).expanduser().resolve())
+            except OSError:
+                resolved = ""
+            roots = project.aliases.get(self.device_id, [])
+            matched_root = max((r for r in roots if resolved.startswith(r.rstrip("/") + "/")), key=len, default="")
+            if matched_root:
+                rel = resolved[len(matched_root.rstrip("/")) + 1:]
+                subpath_terms.update(terms(rel))
+        entities: set[str] = set()
+        categories: set[str] = set()
+        events = self.index.recent_session_events(agent_id, session_id, spaces, 2)
+        if events:
+            snippet = strip_memory_context(" ".join(
+                f"{truncate(e.user_text, 400)} {truncate(e.assistant_text, 400)}" for e in events
+            ))
+            visible = self.index.entities_in(spaces)
+            linked = link(snippet, visible)
+            if linked:
+                entities.update(self.recaller.specific_entities(linked, gate) if gate.rarity else linked)
+            counts = self.index.categories_in(spaces, [s.value for s in RECALLABLE])
+            narrow = {c for c, n in counts.items() if n <= NARROW_CATEGORY_MEMORIES}
+            if narrow:
+                categories.update(normalize(c) for c in mentioned(snippet, narrow))
+        return TopicFocus(frozenset(subpath_terms), frozenset(entities), frozenset(categories))
+
     # ------------------------------------------------------------------ per-turn hooks
     def hook_recall(self, agent_id: str, session_id: str, prompt: str, cwd: str = "", mode: str = "inject") -> dict[str, Any]:
         started = time.monotonic()
@@ -566,9 +604,10 @@ class MemoryHub:
             self.runtime.audit("recall.vector_degraded", {"agent_id": agent_id, "mode": embed_mode, "policy": policy,
                                                            "cache_hit": vector is not None})
         gate = self._gate(rs)
-        keys = self.recaller.query_keys(prompt[:4000], gate)  # once per turn, shared by every route below
+        focus = self._topic_focus(agent_id, session_id, spaces, cwd, project, gate)
+        keys = self.recaller.query_keys(prompt[:4000], gate, spaces)  # once per turn, shared by every route below
         hits = self.recaller.search(prompt[:4000], spaces, limit=rs["max_items"], min_relevance=rs["min_relevance"],
-                                    exclude=seen, vector=vector, gate=gate, keys=keys)
+                                    exclude=seen, vector=vector, gate=gate, keys=keys, focus=focus)
         hits, contextual = self._with_session_context(prompt, agent_id, session_id, spaces, seen, hits, rs)
 
         if pending is not None:
@@ -599,16 +638,24 @@ class MemoryHub:
         structure = self._structure_lines(prompt[:4000], spaces, seen, gate, keys)
         attach = AttachPolicy.from_settings(rs) if not deep else None
         shown = {item_id for _, item_id in structure} | seen
+        drafting = self.cognition.drafting()
+        corrections = self.drafts.corrections(h.memory.id for h in hits) if drafting else {}
         for rank, hit in enumerate(hits):
             line = memory_line(hit.memory)
             owner[line] = hit.memory.id
+            pending = [correction_line(d.op, d.memory) for d in corrections.get(hit.memory.id, [])[-1:]]
             if deep:
                 extra = evidence_block(hit.memory, self.recaller.raw_evidence(hit.memory, spaces), allow_missing=False)
-            elif attach is not None and rank < attach.items:
+            elif attach is not None and rank < attach.items and not pending:
                 extra = self._attachment(hit.memory, spaces, attach, prompt, shown)
             else:
                 extra = []
-            blocks.append([line, *extra])
+            blocks.append([line, *pending, *extra])
+        if drafting:
+            # Today's drafts follow the formal memories: staged conclusions, settled by the night.
+            for line, draft_id in self._draft_lines(prompt[:4000], spaces, seen, gate, keys, hits, rs):
+                owner[line] = draft_id
+                blocks.append([line])
         for line, item_id in structure:
             owner[line] = item_id
             blocks.append([line])
@@ -634,6 +681,29 @@ class MemoryHub:
         strategy = "recall-v2" + ("-context" if contextual else "") + ("-rewrite" if rewritten else "") + ("-deep" if deep else "")
         self.runtime.log_delivery(agent_id, session_id, truncate(prompt, 500), ids, strategy)
         return {"context": wrap(lines), "memory_ids": ids, "deep": deep, "project": project.name if project else ""}
+
+    def _draft_lines(self, prompt: str, spaces: list[str], seen: set[str], gate: Gate, keys, hits: list[Hit],
+                     rs: dict[str, Any]) -> list[tuple[str, str]]:
+        """Pending drafts the question's words carry, as (line, draft id); gated like the formal memories."""
+        limit = int(self.runtime.settings()["drafts"]["recall_items"])
+        if keys is not None and gate.enabled:
+            score = lambda words: keys.coverage(words) if keys.matches(words, gate.min_coverage) else None
+        elif keys is not None:
+            score = lambda words: keys.coverage(words) or None
+        else:
+            score = None
+        formal = {h.memory.id for h in hits}
+        out: list[tuple[str, str]] = []
+        for draft, _ in self.drafts.search(prompt, spaces, limit * 3, score, float(rs["min_relevance"])):
+            memory = draft.memory
+            if (memory is None or draft.id in seen or memory.id in formal or memory.claim in NOT_RECALLED_CLAIMS
+                    or memory.status not in RECALLABLE):
+                continue
+            formal.add(memory.id)  # a memory drafted twice today is shown once, newest wording first
+            out.append((draft_line(memory, draft.id), draft.id))
+            if len(out) >= limit:
+                break
+        return out
 
     def _attachment(self, memory: Memory, spaces: list[str], policy: AttachPolicy, prompt: str,
                     shown: set[str]) -> list[str]:
@@ -668,12 +738,15 @@ class MemoryHub:
         best_coverage = best_cosine = 0.0
         if keys is not None:
             for row in self.index.memory_candidates(list(keys.weights), spaces, [s.value for s in RECALLABLE], limit=50):
-                best_coverage = max(best_coverage, keys.coverage(row["terms"]))
+                if row["memory"].claim not in NOT_RECALLED_CLAIMS:
+                    best_coverage = max(best_coverage, keys.coverage(row["terms"]))
         if vector is not None and not self.index.graph:
-            best_cosine = max((vector.similarity(m) for m in self.index.recallable_memories(spaces, [s.value for s in RECALLABLE])),
+            best_cosine = max((vector.similarity(m) for m in self.index.recallable_memories(spaces, [s.value for s in RECALLABLE])
+                               if m.claim not in NOT_RECALLED_CLAIMS),
                               default=0.0)
         elif vector is not None:
-            found = self.index.vector_search(vector.vector, spaces, [s.value for s in RECALLABLE], 1)
+            found = [(m, s) for m, s in self.index.vector_search(vector.vector, spaces, [s.value for s in RECALLABLE], 5)
+                     if m.claim not in NOT_RECALLED_CLAIMS]
             best_cosine = found[0][1] if found else 0.0
         self.runtime.audit("recall.abstained", {
             "agent_id": agent_id, "session_id": session_id, "prompt_len": len(prompt), "deep": deep,
@@ -971,7 +1044,11 @@ class MemoryHub:
         spaces = self.spaces_for(agent_id, project.space if project else "")
         hits = self.recaller.search(query, spaces, limit=limit, min_relevance=0.05,
                                     vector=self._vector_for_text(query, self.projects.embedding_policy(cwd)))
-        lines = [memory_line(h.memory) for h in hits] + [line for line, _ in self._structure_lines(query, spaces, set())]
+        lines = [memory_line(h.memory) for h in hits]
+        if self.cognition.drafting():
+            lines += [line for line, _ in self._draft_lines(query, spaces, set(), Gate(), None, hits,
+                                                            self.runtime.settings()["recall"])]
+        lines += [line for line, _ in self._structure_lines(query, spaces, set())]
         self.runtime.log_delivery(agent_id, session_id, truncate(query, 500), [h.memory.id for h in hits], "recall-v2-api")
         return {
             "items": [{"memory": h.memory.model_dump(mode="json"), "score": round(h.score, 4), "relevance": round(h.relevance, 4),
@@ -1091,8 +1168,14 @@ class MemoryHub:
     async def process_pending(self, limit: int = 20) -> int:
         return await self.cognition.process_jobs(limit)
 
+    def recover_drafts(self) -> dict[str, int]:
+        return self.cognition.recover_drafts()
+
     async def consolidate(self) -> dict[str, Any]:
         return await self.cognition.consolidate()
+
+    async def nightly_understanding(self, dry_run: bool = False) -> dict[str, Any]:
+        return await self.cognition.nightly_understanding(dry_run=dry_run)
 
     # ------------------------------------------------------------------ sync / index
     def rebuild(self, vectors_only: bool = False) -> str:
@@ -1103,6 +1186,9 @@ class MemoryHub:
             generation = self.index.generation
         else:
             generation = self.index.rebuild(self.repository)
+            # Git only knows turns that reached a cognitive commit; the ones waiting as drafts stay handled.
+            for key in self.drafts.turn_keys():
+                self.index.mark_event_processed(key)
         self.runtime.audit("index.rebuilt", {"generation": generation, "vectors_only": vectors_only})
         return generation
 
@@ -1550,6 +1636,7 @@ class MemoryHub:
             "active_memories": counts.get(MemoryStatus.active.value, 0),
             "review_memories": counts.get(MemoryStatus.review.value, 0),
             "unprocessed_turns": counts.get("_unprocessed_turns", 0),
+            "drafts": {"enabled": self.cognition.drafting(), **self.drafts.counts()},
             "agents": len(self.repository.list_agents()),
             "projects": len(self.repository.list_projects()),
             "index_generation": self.index.generation,

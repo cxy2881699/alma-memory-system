@@ -169,10 +169,10 @@ async def test_agent_actions_are_never_rewritten_as_user_behavior(hub, two_agent
     # A process record is allowed, but it says "Agent", never "用户".
     action = memories["Agent 删除了 3 个临时文件"]
     assert action.claim == Claim.agent_action and action.type == "event"
-    # Agent actions are activity, not injectable user knowledge.
-    assert all(item["memory"]["claim"] != "agent_action" for item in hub.recall(a, "删除临时文件")["items"])
-    assert {m.id for m in memories.values() if m.claim == Claim.agent_action}.isdisjoint(
-        {item["memory"]["id"] for item in hub.recall(a, "删除临时文件")["items"]})
+    # Agent actions are recallable as process records, ranked below user instructions/facts.
+    recalled = hub.recall(a, "删除临时文件")["items"]
+    assert [item["memory"]["id"] for item in recalled[:2]] == [instruction.id, action.id]
+    assert "agent_action" in recalled[1]["reasons"]
     assert event.user_text == user
 
 

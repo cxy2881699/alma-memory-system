@@ -15,6 +15,7 @@ from .recall import Gate, Recaller
 from .understood_routes import category_hits, mentioned
 
 if TYPE_CHECKING:
+    from .drafts import DraftStore
     from .index import LocalIndex
 
 SEARCH_LIMIT = 200
@@ -30,7 +31,23 @@ def entry(memory: Memory, via: str) -> dict[str, Any]:
             "status": memory.status.value, "via": via}
     if via == "just_shown":
         item["just_shown"] = True
+    if via == "draft":
+        item["stage"] = "draft"
     return item
+
+
+def with_drafts(chosen: dict[str, tuple[Memory, str]], drafts: DraftStore, query: str, spaces: list[str],
+                limit: int) -> dict[str, tuple[Memory, str]]:
+    """Add today's drafts the turn's words touch, so a later turn updates them instead of repeating them."""
+    out = dict(chosen)
+    for draft, _ in drafts.search(query, spaces, limit * 2):
+        memory = draft.memory
+        if memory is None or memory.id in out or memory.claim in SKIP or memory.status not in RECALLABLE:
+            continue
+        out[memory.id] = (memory, "draft")
+        if sum(1 for _, via in out.values() if via == "draft") >= limit:
+            break
+    return out
 
 
 def select(recaller: Recaller, index: LocalIndex, query: str, spaces: list[str], gate: Gate, vector,

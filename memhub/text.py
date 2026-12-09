@@ -18,6 +18,13 @@ from functools import lru_cache
 MEMORY_CONTEXT_RE = re.compile(r"<memory_context>.*?</memory_context>\s*", re.S)
 _CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
 _LATIN = re.compile(r"[a-z0-9_]+(?:[.\-][a-z0-9_]+)*")
+# Single-letter experiment groups ("B组", "A、C两个组") and option labels ("选B", "方案 B") would otherwise
+# vanish because single Latin letters are dropped and "组" is a single character.
+_GROUP_TAG = re.compile(
+    r"(?<![a-z0-9])([a-z](?:\s*[、/与和及或,，]\s*[a-z])*)\s*(?:两|三|四|各)?个?组",
+    re.IGNORECASE,
+)
+_SCHEME_TAG = re.compile(r"(?:方案|选项|选)\s*([a-z])(?![a-z0-9])|(?<![a-z0-9])([a-z])\s*方案", re.IGNORECASE)
 _LATIN_STOP = {
     "the", "a", "an", "is", "are", "was", "be", "to", "of", "in", "on", "for", "and", "or", "it",
     "this", "that", "with", "as", "at", "by", "we", "i", "you", "my", "me", "do", "does", "what",
@@ -76,6 +83,16 @@ def is_guess(word: str) -> bool:
     return bool(_CJK_RUN.fullmatch(word)) and len(word) > 1 and word not in _jieba().dt.FREQ and word not in _dictionary
 
 
+def bg_word_freq(word: str) -> int:
+    """General-language word count from jieba's built-in corpus (0 for unknown or custom terms)."""
+    return int(_jieba().dt.FREQ.get(word, 0))
+
+
+def bg_total_freq() -> int:
+    """Total token count of jieba's built-in general-language dictionary (~60.1M)."""
+    return int(_jieba().dt.total) or 60_000_000
+
+
 def is_everyday(word: str) -> bool:
     """A single Chinese character ("存", "新"): too loose to name a topic by itself."""
     return len(word) == 1 and bool(_CJK_RUN.fullmatch(word))
@@ -108,6 +125,13 @@ def terms(text: str) -> list[str]:
     out: dict[str, None] = {}
     for run in _CJK_RUN.findall(text):
         _cjk_terms(run, out)
+    for match in _GROUP_TAG.finditer(text):
+        for letter in re.findall(r"[a-z]", match.group(1)):
+            out[f"{letter}组"] = None
+    for match in _SCHEME_TAG.finditer(text):
+        letter = match.group(1) or match.group(2)
+        if letter:
+            out[f"方案{letter}"] = None
     for word in _LATIN.findall(text):
         if len(word) >= 2 and word not in _LATIN_STOP:
             out[word] = None

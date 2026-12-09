@@ -106,3 +106,30 @@ def test_one_strong_word_is_enough_for_a_short_question():
     stats = _stats(["UI 组件库使用 shadcn/ui"] + [f"第{i}条记录" for i in range(60)])
     keys = query_keys(terms("组件库用哪个"), stats, 0.15, 50)
     assert keys.matches(set(terms("UI 组件库使用 shadcn/ui")), 0.20)
+
+
+def test_s1_group_and_scheme_tokens_are_preserved():
+    toks = set(terms("A、C两个组在B组的对比实验，最终选B和方案 B"))
+    assert {"a组", "c组", "b组", "方案b"} <= toks
+    stats = _stats(["实验B组混响参数更好，临时选B"] + [f"第{i}条日常记录" for i in range(60)])
+    keys = query_keys(terms("实验B组当时是不是选B"), stats, 0.15, 50)
+    assert "b组" in keys.rare
+    assert "方案b" not in keys.rare  # local option labels reinforce context, never vouch alone
+
+
+def test_s1_prior_smoothed_idf_and_meta_terms_do_not_vouch_alone():
+    docs = [
+        "最终版本修改了配置文件",
+        "希望研究效果最好的方案",
+        "采用 cordis 框架组织长期记忆",
+        "音乐工程混音轨道参数",
+    ] + [f"第{i}条独立记录" for i in range(60)]
+    stats = _stats(docs)
+    assert stats.idf("cordis") > stats.idf("希望")
+    assert stats.idf("cordis") > stats.idf("最终")
+    meta_keys = query_keys(terms("最终版本修改了哪个文件"), stats, 0.15, 50)
+    assert not meta_keys.rare
+    assert not meta_keys.matches(set(terms("最终版本修改了配置文件")), 0.20)
+    protected = query_keys(terms("音乐效果最好的是哪个"), stats, 0.15, 50, protected_terms=frozenset({"音乐"}))
+    assert "音乐" in protected.rare and "效果" not in protected.rare
+

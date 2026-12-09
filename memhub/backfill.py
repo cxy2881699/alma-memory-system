@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from .cognitive import Changes
 from .model_gateway import load_prompt
-from .models import NOT_RECALLED_CLAIMS, RECALLABLE, Memory
+from .models import AGENT_CLAIMS, RECALLABLE, Memory
 from .understanding import parse
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ def pending(hub: MemoryHub) -> list[Memory]:
     local_model = hub.cognition._model_is_local("extract")
     memories = [
         m for m in hub.repository.list_memories()
-        if m.status in RECALLABLE and m.claim not in NOT_RECALLED_CLAIMS and not m.domain
+        if m.status in RECALLABLE and m.claim not in AGENT_CLAIMS and not m.domain
         # Private memories only go to a model on this machine, as in extraction.
         and (m.sync_remote or local_model)
     ]

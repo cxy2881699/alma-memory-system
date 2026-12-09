@@ -56,8 +56,10 @@ class Claim(str, Enum):
     agent_observation = "agent_observation"  # the Agent observed the memory system, a tool or a search result
 
 
-# Kept for the activity record but never injected as user knowledge.
-NOT_RECALLED_CLAIMS = frozenset({Claim.agent_action, Claim.agent_observation})
+# Records about the Agent itself: never inferred, never consolidated into user insights.
+AGENT_CLAIMS = frozenset({Claim.agent_action, Claim.agent_observation})
+# Meta-observations ("searched X, 0 hits") stay in the activity log; concrete Agent deliverables and pitfalls remain recallable.
+NOT_RECALLED_CLAIMS = frozenset({Claim.agent_observation})
 
 
 class Evidence(BaseModel):
@@ -252,6 +254,11 @@ class Episode(BaseModel):
     def searchable_text(self) -> str:
         return " ".join([self.title, self.goal, self.outcome, *(s.text for s in self.steps)])
 
+    def recall_text(self, window: int = 4) -> str:
+        """Bounded view matched at recall time: matches what `episode_line` actually shows."""
+        recent = self.steps[-window:] if window > 0 else self.steps
+        return " ".join(filter(None, [self.title, self.goal, self.outcome, *(s.text for s in recent)]))
+
     def event_ids(self) -> set[str]:
         return {s.event_id for s in self.steps}
 
@@ -290,7 +297,7 @@ class MemoryRevision(BaseModel):
 
 class CognitiveCommit(BaseModel):
     id: str
-    kind: Literal["extract", "explicit", "consolidate", "revise"] = "extract"
+    kind: Literal["extract", "explicit", "consolidate", "revise", "night"] = "extract"
     event_refs: list[str] = Field(default_factory=list)
     memory_ids: list[str] = Field(default_factory=list)
     revision_ids: list[str] = Field(default_factory=list)

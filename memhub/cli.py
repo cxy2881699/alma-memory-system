@@ -340,6 +340,8 @@ def main(argv: list[str] | None = None) -> int:
     undo = sub.add_parser("undo")
     undo.add_argument("memory_id")
 
+    sub.add_parser("recover-drafts", help="草稿库丢失后，从 Git 里尚未经过夜间理解的原始对话重新生成草稿")
+    sub.add_parser("night", help="夜间理解：确认或取消今天白天的草稿（drafts enabled only）")
     for name in ("process", "consolidate", "sync", "pull", "push"):
         sub.add_parser(name)
     understand = sub.add_parser("understand", help="给写入时还没做理解的已有记忆补上推理、场景、领域和类别（会调用抽取模型）")
@@ -581,6 +583,10 @@ def run_command(hub: MemoryHub, args) -> int:
         emit([r.model_dump(mode="json") for r in hub.deprecate_event(args.event_id, reason=args.reason)], args.json)
     elif command == "undo":
         emit(hub.undo(args.memory_id), args.json)
+    elif command == "recover-drafts":
+        emit(hub.recover_drafts(), args.json)
+    elif command == "night":
+        emit(asyncio.run(hub.nightly_understanding()), args.json)
     elif command == "process":
         emit({"processed": asyncio.run(hub.process_pending(100))}, args.json)
     elif command == "consolidate":

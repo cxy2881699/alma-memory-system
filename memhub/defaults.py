@@ -47,6 +47,10 @@ DEFAULTS: dict[str, Any] = {
         "gate_min_cosine": 0.45,
         # ...and at least this much above the library's 90th-percentile similarity to the question.
         "gate_cosine_margin": 0.08,
+        # A marginal lexical-only hit (`coverage < gate_unconfirmed_coverage`) whose cached vector sits below
+        # `gate_veto_cosine` is cross-domain homonym noise ("3D 渲染" vs "MIDI 渲染") and is vetoed. 0 disables.
+        "gate_veto_cosine": 0.35,
+        "gate_unconfirmed_coverage": 0.35,
         # Rank fusion: each route ranks on its own, then weighted RRF orders the candidates.
         "rrf_enabled": True,
         "route_weights": {"lexical": 1.0, "vector": 1.0, "graph": 0.8, "time": 0.8, "rewrite": 0.7,
@@ -92,9 +96,18 @@ DEFAULTS: dict[str, Any] = {
         "context_chars": 16000,
         # Characters for related existing memories (all gated hits, just-shown ones and graph neighbours).
         "known_chars": 12000,
+        # Today's drafts shown to extraction next to the formal memories (drafts on only).
+        "known_drafts": 8,
         # One request's input. A turn that does not fit is split into segments; nothing of it is dropped.
         "max_input_chars": 120000,
         "min_segment_chars": 8000,
+    },
+    "drafts": {
+        # Daytime extraction and explicit operations wait in drafts.db for the nightly understanding.
+        # Off until the nightly pass is on: with no night, drafts would never become memories.
+        "enabled": False,
+        # Today's drafts injected per turn, after the formal memories.
+        "recall_items": 3,
     },
     "consolidate": {
         # Local hour of the daily "sleep" pass; push follows it.

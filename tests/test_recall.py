@@ -227,3 +227,109 @@ def test_everyday_words_do_not_make_a_topic():
     keys = query_keys(terms("继续"), TermStats.build(docs, set().union(*docs)), 0.15, 50)
     assert not keys.rare
     assert not keys.matches(docs[0], 0.20)
+
+
+def test_s2_agent_action_penalty_and_inference_formatting(hub, two_agents):
+    from memhub.cognitive import Changes
+    from memhub.models import Claim
+    from memhub.recall import draft_line, memory_line
+
+    a, b = two_agents
+    hub.remember(a, "Redis 缓存过期时间统一设为 300 秒", scope="user", memory_type="fact")
+    hub.remember(a, "Agent 将 Redis 缓存过期时间设为 300 秒", scope="user", memory_type="fact")
+    memories = {m.content: m for m in hub.repository.list_memories()}
+    user_mem = memories["Redis 缓存过期时间统一设为 300 秒"].model_copy(
+        update={"inference": "避免高频接口击穿下游数据库"}
+    )
+    agent_mem = memories["Agent 将 Redis 缓存过期时间设为 300 秒"].model_copy(
+        update={"claim": Claim.agent_action}
+    )
+    changes = Changes(hub.repository)
+    changes.put(user_mem, "update")
+    changes.put(agent_mem, "update")
+    hub.cognition._commit(changes, kind="explicit", actor=a)
+
+    hits = hub.recaller.search("Redis 缓存过期时间", ["user/shared"])
+    assert [h.memory.id for h in hits[:2]] == [user_mem.id, agent_mem.id]
+    assert hits[0].score > hits[1].score and "agent_action" in hits[1].reasons
+
+    line = memory_line(user_mem)
+    assert "推论：避免高频接口击穿下游数据库" in line and line.endswith(f"#{user_mem.id}")
+    dline = draft_line(user_mem, "drf_demo")
+    assert "推论：避免高频接口击穿下游数据库" in dline and dline.endswith("#drf_demo")
+
+
+def test_s3_semantic_veto_blocks_marginal_lexical_homonym_noise(hub, two_agents):
+    from memhub.recall import Gate, VectorQuery
+
+    a, _ = two_agents
+    for i in range(60):
+        hub.remember(a, f"第{i}号归档记录：独立项目备忘录", scope="user")
+    m_music_id = hub.remember(a, "FluidSynth 钢琴混音鼓组声场渲染参数配置", scope="user", memory_type="experience")["memory_ids"][0]
+    m_3d_id = hub.remember(a, "Blender 角色贴图毛发渲染参数", scope="user", memory_type="experience")["memory_ids"][0]
+    m_high_cov_id = hub.remember(a, "钢琴混音鼓组声场渲染参数归档", scope="user", memory_type="experience")["memory_ids"][0]
+    m_offline = hub.repository.get_memory(
+        hub.remember(a, "音频母带离线渲染参数", scope="user", memory_type="experience")["memory_ids"][0]
+    )
+    vecs = {
+        m_music_id: [0.96, 0.28],
+        m_3d_id: [0.20, 0.98],       # marginal lexical overlap (<0.35) + cosine 0.20 < 0.35 -> vetoed
+        m_high_cov_id: [0.20, 0.98], # high lexical overlap (>=0.35) -> never vetoed even if vector disagrees
+    }
+    vq = VectorQuery(vector=[1.0, 0.0], lookup=lambda m: vecs.get(m.id))
+    gate = Gate(rarity=True, enabled=True, veto_cosine=0.35, unconfirmed_coverage=0.35)
+    query = "FluidSynth 钢琴混音鼓组声场渲染参数怎么调"
+    hits = hub.recaller.search(query, ["user/shared"], vector=vq, gate=gate)
+    hit_ids = [h.memory.id for h in hits]
+    assert m_music_id in hit_ids
+    assert m_high_cov_id in hit_ids
+    assert m_3d_id not in hit_ids
+    # Memories without cached vectors are never falsely vetoed when embeddings are missing.
+    if hub.recaller.query_keys(query, gate, ["user/shared"]).matches(set(terms(m_offline.content)), gate.min_coverage):
+        assert m_offline.id in hit_ids
+
+
+def test_s4_episode_windowing_and_workspace_subpath_focus(hub, two_agents):
+    from memhub.models import Episode, EpisodeStep, utcnow
+
+    a, b = two_agents
+    now = utcnow()
+    bloated_steps = [
+        EpisodeStep(order=1, text="初始化工程目录", event_id="e1", quote="初始化", at=now),
+        EpisodeStep(order=2, text="顺手检查了 ClickHouse 分区表配置", event_id="e2", quote="检查", at=now),
+    ] + [
+        EpisodeStep(order=i, text=f"调整前端按钮圆角与阴影样式第{i}版", event_id=f"e{i}", quote="样式", at=now)
+        for i in range(3, 28)
+    ]
+    bloated = Episode(
+        id="ep_bloated", space="user/shared", title="前端样式走查", status="ongoing",
+        goal="统一按钮视觉细节", steps=bloated_steps, source_agent=a, started_at=now, updated_at=now,
+    )
+    focused = Episode(
+        id="ep_focused", space="user/shared", title="ClickHouse 分区表性能排查", status="succeeded",
+        goal="定位 ClickHouse 分区表慢查询", outcome="合并零碎分区后恢复正常",
+        steps=[EpisodeStep(order=1, text="定位到 ClickHouse 分区表过多", event_id="ef1", quote="ClickHouse", at=now)],
+        source_agent=a, started_at=now, updated_at=now,
+    )
+    for ep in (bloated, focused):
+        hub.repository.put_episode(ep)
+        hub.index.upsert_episode(ep)
+
+    eps = hub.recaller.episodes("ClickHouse 分区表怎么排查", ["user/shared"])
+    assert [e.id for e in eps] == ["ep_focused"]
+
+    ws = hub.os_home / "workspace"
+    sub_music = ws / "music-pilot"
+    sub_avatar = ws / "avatar-rig"
+    sub_music.mkdir(parents=True)
+    sub_avatar.mkdir(parents=True)
+    # Register root workspace first so subfolders resolve into the shared workspace project.
+    hub.remember(a, "workspace 根目录初始化说明", cwd=str(ws))
+    m1_id = hub.remember(a, "导出采样率固定为 48kHz（music-pilot 混音规范）", cwd=str(sub_music), memory_type="convention")["memory_ids"][0]
+    m2_id = hub.remember(a, "导出采样率固定为 16kHz（avatar-rig 语音驱动规范）", cwd=str(sub_avatar), memory_type="convention")["memory_ids"][0]
+
+    r_music = hub.hook_recall(b, "s-music", "导出采样率固定为多少", cwd=str(sub_music))
+    r_avatar = hub.hook_recall(b, "s-avatar", "导出采样率固定为多少", cwd=str(sub_avatar))
+    assert r_music["memory_ids"][0] == m1_id
+    assert r_avatar["memory_ids"][0] == m2_id
+
