@@ -44,6 +44,38 @@ def should_rewrite(prompt: str) -> bool:
     return not TECH.search(prompt) or bool(STRONG.search(prompt))
 
 
+# Zero-cost session anchoring cues: option picks ("选B"), conversational continuations, and elliptical
+# follow-ups that lean on the last 1-2 turns without saying "上次/之前".
+FOLLOWUP_TRIGGERS = re.compile(
+    r"(?:^|[\s，,。：:；;])(?:选\s*[a-z0-9]|方案\s*[a-z0-9]|第[一二三四1-4](?:个|版|首|种|套|组))"
+    r"|^(?:那|那就|所以|还是|另外|顺便|还有|对了|不过|但是|而且|那么|接着)"
+    r"|还是不|也不对|为什么.*(?:这么差|不对|失败|报错|没)|怎么还|改成|换成|换用|刚才|刚刚"
+    r"|\b(?:option|plan|choice)\s+[a-d1-4]\b",
+    re.IGNORECASE,
+)
+CLARIFY_TRIGGERS = re.compile(
+    r"不是说|我的意思是|你理解错了|理解反了|说错了|搞错了|纠正一下|澄清一下|并非不能|当然可以"
+    r"|\b(?:not saying|i meant|to clarify|you misunderstood)\b",
+    re.IGNORECASE,
+)
+
+
+def needs_session_context(prompt: str, rare_count: int = 0, own_topic_limit: int = 3) -> bool:
+    """Whether zero-cost recent-turn anchoring should run (broader than LLM query rewriting)."""
+    if should_rewrite(prompt):
+        return True
+    text = (prompt or "").strip()
+    if not text or "```" in text or len(text) > 280 or rare_count >= own_topic_limit:
+        return False
+    return bool(FOLLOWUP_TRIGGERS.search(text))
+
+
+def is_clarification(prompt: str) -> bool:
+    """Direct user clarification of what was just said/recalled: bypasses session dedup so context stays grounded."""
+    text = (prompt or "").strip()
+    return bool(text) and "```" not in text and len(text) <= 500 and bool(CLARIFY_TRIGGERS.search(text))
+
+
 async def rewrite_queries(gateway: ModelGateway, home: Path, prompt: str, history: list[str]) -> list[str]:
     """Search queries that resolve the prompt's references; [] means "search with the prompt alone".
 

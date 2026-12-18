@@ -16,6 +16,12 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 MEMORY_CONTEXT_RE = re.compile(r"<memory_context>.*?</memory_context>\s*", re.S)
+SYSTEM_NOISE_RE = re.compile(
+    r"<task-notification\b[^>]*>.*?(?:</task-notification>\s*|$)"
+    r"|<system[-_](?:notification|reminder)\b[^>]*>.*?</system[-_](?:notification|reminder)>\s*"
+    r"|<local-command-(?:stdout|stderr|caveat)\b[^>]*>.*?</local-command-(?:stdout|stderr|caveat)>\s*",
+    re.S | re.IGNORECASE,
+)
 _CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
 _LATIN = re.compile(r"[a-z0-9_]+(?:[.\-][a-z0-9_]+)*")
 # Single-letter experiment groups ("B组", "A、C两个组") and option labels ("选B", "方案 B") would otherwise
@@ -33,7 +39,9 @@ _LATIN_STOP = {
 
 
 def strip_memory_context(text: str) -> str:
-    return MEMORY_CONTEXT_RE.sub("", text or "").strip()
+    cleaned = MEMORY_CONTEXT_RE.sub("", text or "")
+    cleaned = SYSTEM_NOISE_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 # Characters that carry no topic on their own: a word made only of them is dropped.
@@ -175,8 +183,8 @@ def time_range(text: str, now: datetime | None = None) -> tuple[str, str] | None
         span = (today - timedelta(days=2), today - timedelta(days=1))
     elif "昨天" in folded or "yesterday" in folded:
         span = (today - timedelta(days=1), today)
-    elif "今天" in folded or "today" in folded:
-        span = (today, today + timedelta(days=1))
+    elif "今天" in folded or "today" in folded or re.search(r"刚才|刚刚|\bjust now\b", folded):
+        span = (today, today + timedelta(seconds=86400))
     elif re.search(r"上周|上个?星期|上个?礼拜|last week", folded):
         span = (monday - timedelta(days=7), monday)
     elif re.search(r"本周|这周|这个?星期|this week", folded):
@@ -202,6 +210,18 @@ _HISTORICAL = re.compile(
 def is_historical(query: str) -> bool:
     """The question is about a past point in time rather than now, so age should not affect ranking."""
     return bool(_HISTORICAL.search(query or ""))
+
+
+_LATEST = re.compile(
+    r"最新|刚才|刚刚|新制作|新做|刚做|刚改|刚生成|新生成|最新一版|最新版|目前最新"
+    r"|\b(?:latest|newest|just now|most recent)\b",
+    re.IGNORECASE,
+)
+
+
+def is_latest(query: str) -> bool:
+    """The user explicitly asks for the newest artifact or decision, so freshness should weigh steeply."""
+    return bool(_LATEST.search(query or "")) and not is_historical(query)
 
 
 def truncate(text: str, limit: int) -> str:

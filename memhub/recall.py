@@ -11,7 +11,7 @@ from .entities import link, normalize
 from .index import LocalIndex
 from .models import NOT_RECALLED_CLAIMS, RECALLABLE, Claim, EntityRelation, Episode, Memory, MemoryStatus, SourceEvent
 from .rarity import STOP_TERMS, QueryKeys, TermStats, query_keys
-from .text import is_everyday, is_historical, relevance, strip_memory_context, terms, time_range, truncate
+from .text import is_everyday, is_historical, is_latest, relevance, strip_memory_context, terms, time_range, truncate
 from .tools import parts as tool_parts
 from .understood_routes import NARROW_CATEGORY_MEMORIES, category_hits, error_signatures, mentioned, scene_bar, signature_hits
 
@@ -59,6 +59,7 @@ class Gate:
     # Rank fusion of the routes (RRF) instead of the best route's score; None keeps the original ranking.
     route_weights: dict[str, float] | None = None
     rrf_k: int = 60
+    rrf_alpha: float = 0.6
     # Two memories this close are the same thing said twice; only the better one is kept. 0 disables.
     dedup_cosine: float = 0.0
     dedup_jaccard: float = 0.85
@@ -77,6 +78,7 @@ class Gate:
                    float(rs["gate_min_cosine"]), float(rs["gate_cosine_margin"]),
                    float(rs["idf_common_df_ratio"]), int(rs["idf_min_docs"]),
                    dict(rs["route_weights"]) if rs["rrf_enabled"] else None, int(rs["rrf_k"]),
+                   float(rs.get("rrf_alpha", 0.6)),
                    float(rs["dedup_cosine"]) if rs["dedup_enabled"] else 0.0,
                    understood=bool(rs["understood_routes_enabled"]), scene_min_cosine=float(rs["scene_min_cosine"]),
                    veto_cosine=float(rs.get("gate_veto_cosine", 0.35)) if enabled else 0.0,
@@ -180,7 +182,8 @@ class Recaller:
                statuses: tuple[MemoryStatus, ...] = RECALLABLE, exclude: set[str] | None = None,
                vector: VectorQuery | None = None,
                skip_claims: frozenset[Claim] = NOT_RECALLED_CLAIMS, gate: Gate | None = None,
-               keys: QueryKeys | None = None, focus: TopicFocus | None = None) -> list[Hit]:
+               keys: QueryKeys | None = None, focus: TopicFocus | None = None,
+               diagnostics: dict[str, Any] | None = None) -> list[Hit]:
         """Candidates from every route, scored and ranked.
 
         With a gate, a candidate is kept only when at least one strong signal supports it; otherwise
@@ -213,18 +216,32 @@ class Recaller:
             coverage = keys.coverage(row["terms"])
             if coverage > 0:
                 add(row["memory"], coverage, "lexical", "words" if keys.matches(row["terms"], gate.min_coverage) else "")
+        cosines: dict[str, float] = {}
+        vector_bar = gate.min_cosine
         if vector is not None:
             # Synonyms, paraphrases and other languages have no shared terms; vectors find them.
             if self.index.graph:
-                pairs = list(self.index.vector_search(vector.vector, spaces, status_values, max(limit, 20)))
+                total_mems = (
+                    self.index.count_recallable_memories(spaces, status_values)
+                    if hasattr(self.index, "count_recallable_memories")
+                    else self.term_stats().memories
+                ) if (gate.enabled and gate.cosine_margin > 0) else 0
+                fetch_k = max(limit, 20, min(max(total_mems // 5 + 20, gate.min_docs), 250))
+                pairs = list(self.index.vector_search(vector.vector, spaces, status_values, fetch_k))
+                sample_n = max(len(pairs), total_mems)
             else:
                 pairs = [(m, vector.similarity(m)) for m in self.index.recallable_memories(spaces, status_values)]
+                sample_n = len(pairs)
             bar = gate.min_cosine
-            if gate.enabled and gate.cosine_margin > 0 and not self.index.graph and len(pairs) >= gate.min_docs:
-                # The 90th-percentile similarity is how close "the subject in general" sits to this question.
+            p90_idx = sample_n // 10
+            if gate.enabled and gate.cosine_margin > 0 and sample_n >= gate.min_docs and len(pairs) > p90_idx:
+                # The 90th-percentile similarity is how close "the subject in general" sits to this question;
+                # computed identically on both SQLite and Neo4j so online and offline gates match.
                 ranked = sorted((s for _, s in pairs), reverse=True)
-                bar = max(bar, ranked[len(ranked) // 10] + gate.cosine_margin)
+                bar = max(bar, ranked[p90_idx] + gate.cosine_margin)
+            vector_bar = bar
             for memory, similarity in pairs:
+                cosines[memory.id] = similarity
                 vrel = vector.scale(similarity)
                 if vrel > 0:
                     add(memory, vrel, "vector", "vector" if similarity >= bar else "")
@@ -256,40 +273,87 @@ class Recaller:
                     candidates[memory.id] = (current[0], min(1.0, current[1] + 0.1), [*current[2], "time"])
         now = datetime.now(timezone.utc)
         today = now.date()
-        # "上次…" asks about a point in the past: newer is not better there.
+        # "上次…" asks about a point in the past: newer is not better there; "最新/刚才" strongly favours the newest.
         historical = is_historical(query)
-        fused = _fuse(route_scores, gate.route_weights, gate.rrf_k) if gate.route_weights is not None else None
-        hits: list[Hit] = []
+        latest = is_latest(query)
+        rejected: list[dict[str, Any]] = []
+        qualified: list[tuple[Memory, float, list[str], list[str]]] = []
         for memory, rel, matched in candidates.values():
             if exclude and memory.id in exclude:
+                if diagnostics is not None:
+                    rejected.append({"id": memory.id, "reason": "excluded_seen", "relevance": round(rel, 4)})
                 continue
             if memory.claim in skip_claims:
-                # The Agent's own operations and observations stay in the activity log; they are not user knowledge.
+                if diagnostics is not None:
+                    rejected.append({"id": memory.id, "reason": f"excluded_claim:{memory.claim.value}", "relevance": round(rel, 4)})
                 continue
             if rel < min_relevance:
+                if diagnostics is not None:
+                    rejected.append({"id": memory.id, "reason": "below_min_relevance", "relevance": round(rel, 4)})
                 continue
             strong_set = set(signals.get(memory.id, ()))
             lex_cov = route_scores.get("lexical", {}).get(memory.id, rel)
+            vetoed_cos: float | None = None
             if (gate.enabled and gate.veto_cosine > 0 and strong_set == {"words"}
                     and lex_cov < gate.unconfirmed_coverage and vector is not None and vector.lookup is not None):
                 from .embeddings import dot
 
                 stored = vector.lookup(memory)
-                if stored is not None and dot(vector.vector, stored) < gate.veto_cosine:
-                    strong_set.discard("words")
+                if stored is not None:
+                    cos_val = cosines.get(memory.id)
+                    if cos_val is None:
+                        cos_val = dot(vector.vector, stored)
+                        cosines[memory.id] = cos_val
+                    if cos_val < gate.veto_cosine:
+                        vetoed_cos = cos_val
+                        strong_set.discard("words")
             strong = sorted(strong_set)
             if gate.enabled and not strong:
-                # No word, meaning, entity or period ties it to the question: injecting it only misleads.
+                if diagnostics is not None:
+                    rejected.append({
+                        "id": memory.id,
+                        "reason": "vetoed_by_cosine" if vetoed_cos is not None else "below_gate",
+                        "relevance": round(rel, 4),
+                        "lexical_coverage": round(lex_cov, 4),
+                        "cosine": round(vetoed_cos if vetoed_cos is not None else cosines.get(memory.id, 0.0), 4),
+                        "content": truncate(memory.content, 80),
+                    })
                 continue
+            qualified.append((memory, rel, matched, strong))
+
+        qualified_ids = {m.id for m, _, _, _ in qualified}
+        if gate.route_weights is not None and qualified_ids:
+            filtered_routes = {
+                route: {mid: sc for mid, sc in sc_map.items() if mid in qualified_ids}
+                for route, sc_map in route_scores.items()
+            }
+            fused = _fuse(filtered_routes, gate.route_weights, gate.rrf_k)
+        else:
+            fused = None
+
+        hits: list[Hit] = []
+        for memory, rel, matched, strong in qualified:
             age_days = max(0.0, (now - memory.updated_at.astimezone(timezone.utc)).total_seconds() / 86400)
-            recency = 1.0 if historical else math.exp(-age_days / DECAY_DAYS.get(memory.type, DEFAULT_DECAY_DAYS))
-            base = fused[memory.id] if fused is not None else rel
-            score = base * (0.75 + 0.15 * recency + 0.10 * memory.confidence)
+            if historical:
+                recency = 1.0
+                freshness_factor = 0.75 + 0.15 * recency + 0.10 * memory.confidence
+            elif latest:
+                decay = min(DECAY_DAYS.get(memory.type, DEFAULT_DECAY_DAYS), 14.0)
+                recency = math.exp(-age_days / decay)
+                freshness_factor = 0.60 + 0.30 * recency + 0.10 * memory.confidence
+            else:
+                recency = math.exp(-age_days / DECAY_DAYS.get(memory.type, DEFAULT_DECAY_DAYS))
+                freshness_factor = 0.75 + 0.15 * recency + 0.10 * memory.confidence
+            base = (gate.rrf_alpha * fused[memory.id] + (1.0 - gate.rrf_alpha) * rel) \
+                if (fused is not None and memory.id in fused) else rel
+            score = base * freshness_factor
             if fused is None:
                 # Found by several independent routes (words, meaning, graph): more likely to matter.
                 # RRF already rewards that, so the bonus applies to the original ranking only.
                 score *= 1 + 0.1 * (len({r.split("-")[0] for r in matched}) - 1)
             reasons = list(matched)
+            if latest and age_days <= 14.0:
+                reasons.append("latest")
             if memory.claim == Claim.agent_action:
                 # Concrete Agent deliverables and pitfalls are useful context, ranked below user statements/instructions.
                 score *= 0.82
@@ -317,9 +381,33 @@ class Recaller:
                 reasons.append("expired")
             hits.append(Hit(memory, rel, score, reasons, strong))
         hits.sort(key=lambda h: (-h.score, -h.memory.updated_at.timestamp(), h.memory.id))
-        if gate.dedup_cosine > 0:
-            return self.select_distinct(hits, limit, gate, vector)
-        return hits[:limit]
+        final_hits = self.select_distinct(hits, limit, gate, vector) if gate.dedup_cosine > 0 else hits[:limit]
+        if diagnostics is not None:
+            diagnostics.update({
+                "query_terms": query_terms,
+                "query_keys": {
+                    "rare": sorted(keys.rare) if keys is not None else [],
+                    "weights": {k: round(v, 4) for k, v in keys.weights.items()} if keys is not None else {},
+                    "unmatched": round(keys.unmatched, 4) if keys is not None else 0.0,
+                },
+                "flags": {"historical": historical, "latest": latest, "gated": gate.enabled, "rrf": fused is not None},
+                "thresholds": {
+                    "min_relevance": min_relevance,
+                    "min_coverage": gate.min_coverage,
+                    "vector_bar": round(vector_bar, 4),
+                    "veto_cosine": gate.veto_cosine,
+                },
+                "hit_metrics": {
+                    h.memory.id: {
+                        "lexical_coverage": round(route_scores.get("lexical", {}).get(h.memory.id, 0.0), 4),
+                        "cosine": round(cosines[h.memory.id], 4) if h.memory.id in cosines else None,
+                        "rrf": round(fused[h.memory.id], 4) if (fused and h.memory.id in fused) else None,
+                    }
+                    for h in final_hits
+                },
+                "rejected": rejected[:20],
+            })
+        return final_hits
 
     def _understood_routes(self, query: str, spaces: list[str], statuses: list[str], gate: Gate,
                            vector: VectorQuery | None, add) -> None:
@@ -332,7 +420,10 @@ class Recaller:
                 add(hit.memory, hit.score, "category", "category" if hit.strong else "")
         if vector is not None and vector.scene_lookup is not None:
             from .embeddings import dot
-            scenes = [(m, stored) for m in self.index.recallable_memories(spaces, statuses)
+            scene_pool = self.index.recallable_memories_with_scenes(spaces, statuses) \
+                if hasattr(self.index, "recallable_memories_with_scenes") \
+                else self.index.recallable_memories(spaces, statuses)
+            scenes = [(m, stored) for m in scene_pool
                       if m.applies_when and (stored := vector.scene_lookup(m)) is not None]
             pairs = [(m, dot(vector.vector, stored)) for m, stored in scenes]
             bar = scene_bar([c for _, c in pairs], gate.scene_min_cosine, gate.cosine_margin, gate.min_docs, gate.enabled)
@@ -580,9 +671,35 @@ def _contained(words_a: set[str], words_b: set[str], share: float) -> bool:
     return len(small) >= CONTAINED_MIN_WORDS and len(small & large) / len(small) >= share
 
 
+_NEGATION_TERMS = frozenset({"取消", "不用", "不再", "弃用", "停用", "放弃", "禁止", "移除", "关闭"})
+_AFFIRM_TERMS = frozenset({"采用", "使用", "启用", "选用", "开启", "保留"})
+
+
+def _reverses_polarity(words_a: set[str], words_b: set[str]) -> bool:
+    """One decision cancels what the other affirms ("取消 Seedream 配图" vs "采用 Seedream 配图")."""
+    neg_a, neg_b = bool(words_a & _NEGATION_TERMS), bool(words_b & _NEGATION_TERMS)
+    if neg_a == neg_b:
+        return False
+    strip_polar = _NEGATION_TERMS | _AFFIRM_TERMS
+    core_a, core_b = words_a - strip_polar, words_b - strip_polar
+    if not core_a or not core_b:
+        return False
+    smaller = min(len(core_a), len(core_b))
+    shared = len(core_a & core_b)
+    return shared >= 3 and shared / smaller >= 0.75
+
+
 def _same(vector_a, words_a: set[str], vector_b, words_b: set[str], gate: Gate) -> bool:
     if _contained(words_a, words_b, gate.dedup_jaccard):
         return True
+    if _reverses_polarity(words_a, words_b):
+        if vector_a is not None and vector_b is not None:
+            from .embeddings import dot
+
+            if dot(vector_a, vector_b) >= min(gate.dedup_cosine, 0.82):
+                return True
+        else:
+            return True
     if vector_a is not None and vector_b is not None:
         from .embeddings import dot
 
@@ -667,6 +784,17 @@ def correction_line(op: str, memory: Memory | None, limit: int = 120) -> str:
     return f"  · 有待确认的纠正（{verb}{said}）"
 
 
+def compensation_line(old_id: str, kind: str, detail: str = "", new_id: str = "") -> str:
+    """Explicitly retract or update a memory already injected into this session earlier."""
+    tail = f" #{new_id}" if new_id else ""
+    if kind == "deprecated":
+        reason = f"（{truncate(detail, 80)}）" if detail else ""
+        return f"- [更正] 本会话此前提供的记忆 #{old_id} 已被弃用{reason}，请勿继续依据该条记录。"
+    if kind == "draft":
+        return f"- [更正·待确认] 本会话此前提供的记忆 #{old_id} 有新更正（{truncate(detail, 140)}）{tail}"
+    return f"- [更正] 本会话此前提供的记忆 #{old_id} 已更新为：{truncate(detail, 160)}{tail}"
+
+
 RECAP = re.compile(r"做了|干了|做过|发生|进展|聊了|聊过|讨论|定了|决定了|学到|总结|回顾|复盘|有哪些|都在|"
                    r"what (?:did|have)|happened|progress|recap|summar")
 
@@ -744,6 +872,23 @@ def wrap(lines: list[str]) -> str:
     return "<memory_context>\n" + HEADER + "\n" + "\n".join(lines) + "\n</memory_context>" if lines else ""
 
 
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.S)
+_BLOCKQUOTE_RE = re.compile(r"(?m)^\s*>.*$")
+_AMBIGUOUS_DEEP_TRIGGERS = frozenset({"当时"})
+
+
 def is_deep(prompt: str, settings: dict[str, Any]) -> bool:
-    folded = prompt.casefold()
-    return any(t.casefold() in folded for t in settings["recall"]["deep_triggers"])
+    cleaned = _BLOCKQUOTE_RE.sub("", _FENCED_CODE_RE.sub(" ", prompt or "")).strip()
+    if not cleaned:
+        return False
+    triggers = [t.casefold() for t in settings["recall"]["deep_triggers"]]
+    if len(cleaned) <= 500:
+        folded = cleaned.casefold()
+        return any(t in folded for t in triggers)
+    # Long pasted reports or logs may mention "当时" in the middle without asking for raw conversation dumps;
+    # inspect only the user's framing instructions at the head/tail and require unambiguous deep triggers.
+    framing = (cleaned[:200] + "\n" + cleaned[-200:]).casefold()
+    strong_triggers = [t for t in triggers if t not in _AMBIGUOUS_DEEP_TRIGGERS]
+    if any(t in framing for t in strong_triggers):
+        return True
+    return "当时" in framing and any(cue in framing for cue in ("怎么说", "什么话", "记录", "记忆", "对话"))

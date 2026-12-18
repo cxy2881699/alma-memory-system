@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -22,6 +23,13 @@ from pathlib import Path
 
 EVENT_NAMES = {"recall": "UserPromptSubmit", "mid": "PostToolUse", "start": "SessionStart"}
 DEADLINES = {"recall": 2.6, "mid": 1.2, "start": 1.8, "capture": 6.0, "notify": 6.0}
+_NOISE_TAGS = re.compile(
+    r"<memory_context>.*?</memory_context>\s*"
+    r"|<task-notification\b[^>]*>.*?(?:</task-notification>\s*|$)"
+    r"|<system[-_](?:notification|reminder)\b[^>]*>.*?</system[-_](?:notification|reminder)>\s*"
+    r"|<local-command-(?:stdout|stderr|caveat)\b[^>]*>.*?</local-command-(?:stdout|stderr|caveat)>\s*",
+    re.S | re.IGNORECASE,
+)
 
 
 class Deadline(Exception):
@@ -186,7 +194,7 @@ def run(event: str, agent: str, home: Path, raw: str) -> object:
             _log(home, f"capture {agent}: spooled ({type(exc).__name__})")
         return fallback(kind, event)
     if event == "recall":
-        prompt = data.get("prompt") or data.get("user_prompt") or data.get("message") or ""
+        prompt = _NOISE_TAGS.sub("", data.get("prompt") or data.get("user_prompt") or data.get("message") or "").strip()
         if not prompt or not session:
             return fallback(kind, event)
         result = _post(hub + "/v1/hook/recall", token, {"session_id": session, "prompt": prompt, "cwd": cwd,

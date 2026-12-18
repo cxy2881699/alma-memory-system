@@ -2,6 +2,11 @@
 
 # Alma 记忆系统
 
+[![License: CC BY-NC 4.0](https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by-nc/4.0/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
+[![Version](https://img.shields.io/badge/version-0.3.0-green.svg)](https://github.com/cxy2881699/alma-memory-system/releases)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+
 **Memory is the soul of an agent.**
 
 一份记忆，给你所有的 AI Agent —— 本机优先、图谱驱动、存在你自己的 GitHub 里。

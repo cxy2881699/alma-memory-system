@@ -80,6 +80,8 @@ class RecallRequest(BaseModel):
     cwd: str = ""
     limit: int = Field(default=10, ge=1, le=50)
     session_id: str = ""
+    gated: bool = False
+    explain: bool = False
 
 
 class ProviderRequest(BaseModel):
@@ -260,12 +262,29 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
 
     # ------------------------------------------------------------------ agent endpoints (Bearer token)
     @app.post("/v1/hook/recall")
-    def hook_recall(request: RecallHookRequest, agent: str = Depends(agent_id)):
-        return hub.hook_recall(agent, request.session_id, request.prompt, request.cwd, request.mode)
+    async def hook_recall(request: RecallHookRequest, http_request: Request, agent: str = Depends(agent_id)):
+        result = await asyncio.to_thread(
+            hub.hook_recall, agent, request.session_id, request.prompt, request.cwd, request.mode,
+            commit_delivery=False,
+        )
+        plan = result.pop("_delivery", None)
+        if plan is not None:
+            if await http_request.is_disconnected():
+                await asyncio.to_thread(hub.rollback_delivery, plan)
+            else:
+                await asyncio.to_thread(hub.commit_delivery, plan)
+        return result
 
     @app.post("/v1/hook/mid")
-    def hook_mid(request: SessionRequest, agent: str = Depends(agent_id)):
-        return hub.hook_mid(agent, request.session_id)
+    async def hook_mid(request: SessionRequest, http_request: Request, agent: str = Depends(agent_id)):
+        result = await asyncio.to_thread(hub.hook_mid, agent, request.session_id, commit_delivery=False)
+        plan = result.pop("_delivery", None)
+        if plan is not None:
+            if await http_request.is_disconnected():
+                await asyncio.to_thread(hub.rollback_delivery, plan)
+            else:
+                await asyncio.to_thread(hub.commit_delivery, plan)
+        return result
 
     @app.post("/v1/hook/start")
     def hook_start(request: SessionRequest, agent: str = Depends(agent_id)):
@@ -306,7 +325,8 @@ def create_app(home: str | Path | None = None, *, worker: bool = False) -> FastA
 
     @app.post("/v1/recall")
     def recall(request: RecallRequest, agent: str = Depends(agent_id)):
-        return hub.recall(agent, request.query, request.cwd, request.limit, request.session_id)
+        return hub.recall(agent, request.query, request.cwd, request.limit, request.session_id,
+                          gated=request.gated, explain=request.explain)
 
     # ------------------------------------------------------------------ local administration
     @app.get("/v1/status")

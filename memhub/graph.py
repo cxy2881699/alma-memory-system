@@ -327,12 +327,29 @@ class GraphIndex:
         turns = {k: known[k] if k in known else fresh.get(k, set()) for k in keys}
         return [set((r["terms"] or "").split()) for r in memories], {k: t for k, t in turns.items() if t}
 
+    def count_recallable_memories(self, spaces: list[str] | None, statuses: list[str]) -> int:
+        if spaces == [] or not statuses:
+            return 0
+        rows = self._run("MATCH (m:Memory) WHERE m.status IN $statuses AND ($spaces IS NULL OR m.space IN $spaces) "
+                         "RETURN count(*) AS n", statuses=statuses, spaces=spaces)
+        return int(rows[0]["n"]) if rows else 0
+
     def recallable_memories(self, spaces: list[str] | None, statuses: list[str]) -> list[Memory]:
         if spaces == [] or not statuses:
             return []
         rows = self._run("MATCH (m:Memory) WHERE m.status IN $statuses AND ($spaces IS NULL OR m.space IN $spaces) "
                          "RETURN m.json AS json", statuses=statuses, spaces=spaces)
         return [Memory.model_validate_json(r["json"]) for r in rows]
+
+    def recallable_memories_with_scenes(self, spaces: list[str] | None, statuses: list[str]) -> list[Memory]:
+        if spaces == [] or not statuses:
+            return []
+        rows = self._run(
+            "MATCH (m:Memory) WHERE m.status IN $statuses AND ($spaces IS NULL OR m.space IN $spaces) "
+            "AND NOT m.json CONTAINS '\"applies_when\":\"\"' RETURN m.json AS json",
+            statuses=statuses, spaces=spaces,
+        )
+        return [m for r in rows if (m := Memory.model_validate_json(r["json"])).applies_when]
 
     def memories_updated_since(self, since: str, statuses: list[str]) -> list[Memory]:
         rows = self._run("MATCH (m:Memory) WHERE m.updated_at > $since AND m.status IN $statuses "

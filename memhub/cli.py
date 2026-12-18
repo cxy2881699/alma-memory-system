@@ -326,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     recall = sub.add_parser("recall")
     recall.add_argument("query")
     recall.add_argument("--cwd", default=os.getcwd(), help="目录，用于识别项目和隐私标记；默认当前目录")
+    recall.add_argument("--limit", type=int, default=10, help="最多返回的记忆条数")
+    recall.add_argument("--gated", action="store_true", help="使用与在线 hook_recall 一致的门控、稀有度与 RRF 排序")
+    recall.add_argument("--explain", action="store_true", help="输出在线门控、词项权重、各路得分与拦截原因诊断")
     show = sub.add_parser("show")
     show.add_argument("memory_id")
     correct = sub.add_parser("correct")
@@ -571,8 +574,36 @@ def run_command(hub: MemoryHub, args) -> int:
             print(f"已写入本机私有区（{result.get('privacy')}）；如需同步到记忆仓库，请加 --share。", file=sys.stderr)
         emit(result, args.json)
     elif command == "recall":
-        result = hub.recall(hub.local_agent(), args.query, args.cwd)
-        emit(result if args.json else (result["context"] or "没有找到相关记忆。"), args.json)
+        result = hub.recall(hub.local_agent(), args.query, args.cwd, limit=args.limit,
+                            gated=args.gated, explain=args.explain)
+        if args.json:
+            emit(result, True)
+        elif args.explain:
+            exp = result.get("explain", {})
+            lines = [
+                f"空间: {', '.join(exp.get('spaces', []))} (project={exp.get('project') or '-'})",
+                f"焦点: subpath={exp.get('focus', {}).get('subpath_terms', [])} "
+                f"entities={exp.get('focus', {}).get('entities', [])} "
+                f"categories={exp.get('focus', {}).get('categories', [])}",
+                f"标记: {exp.get('flags', {})} | 向量就绪: {exp.get('vector_available')} | 阈值: {exp.get('thresholds', {})}",
+                f"专有词(rare): {exp.get('query_keys', {}).get('rare', [])} | 未匹配权重: {exp.get('query_keys', {}).get('unmatched', 0.0)}",
+                f"命中 ({len(result['items'])} 条):",
+            ]
+            for idx_i, item in enumerate(result["items"], 1):
+                m = item["memory"]
+                lines.append(
+                    f"  {idx_i}. #{m['id']} [{m['type']}/{m['claim']}] score={item['score']} rel={item['relevance']} "
+                    f"lex={item.get('lexical_coverage')} cos={item.get('cosine')} signals={item.get('signals')} "
+                    f"reasons={item['reasons']} :: {m['content'][:72]}"
+                )
+            if exp.get("rejected"):
+                lines.append(f"拦截/淘汰 ({len(exp['rejected'])} 条):")
+                for rej in exp["rejected"][:10]:
+                    lines.append(f"  - #{rej['id']} reason={rej['reason']} rel={rej.get('relevance')} "
+                                 f"lex={rej.get('lexical_coverage')} cos={rej.get('cosine')} {rej.get('content', '')}")
+            emit("\n".join(lines), False)
+        else:
+            emit(result["context"] or "没有找到相关记忆。", False)
     elif command == "show":
         emit(hub.memory_detail(args.memory_id) or {"status": "not_found"}, args.json)
     elif command == "correct":

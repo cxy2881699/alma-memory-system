@@ -5,6 +5,27 @@ description = "Alma: one local-first, graph-powered memory shared by all your AI
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "CC-BY-NC-4.0"}
+authors = [
+  {name = "Alma Memory System Contributors"}
+]
+keywords = ["ai", "agent", "memory", "graph", "neo4j", "claude", "cursor", "codex"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://github.com/cxy2881699/alma-memory-system"
+Documentation = "https://github.com/cxy2881699/alma-memory-system#readme"
+Repository = "https://github.com/cxy2881699/alma-memory-system"
+Issues = "https://github.com/cxy2881699/alma-memory-system/issues"
+Changelog = "https://github.com/cxy2881699/alma-memory-system/blob/main/CHANGELOG.md"
+
 dependencies = [
   "fastapi>=0.115,<1",
   "uvicorn>=0.30,<1",

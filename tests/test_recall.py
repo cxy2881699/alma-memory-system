@@ -333,3 +333,239 @@ def test_s4_episode_windowing_and_workspace_subpath_focus(hub, two_agents):
     assert r_music["memory_ids"][0] == m1_id
     assert r_avatar["memory_ids"][0] == m2_id
 
+
+def test_s5_zero_cost_session_context_anchors_option_pick_and_blocks_unrelated_prompt(hub, two_agents):
+    a, b = two_agents
+    hub.remember(a, "三首风格化音乐（City Pop、交响、中国风）评估数字音频工作站重做方案", scope="user", memory_type="decision")
+    hub.capture_turns(b, "s-opt", [{
+        "user": "三首风格化音乐（City Pop、交响、中国风）怎么重做？方案A继续代码合成，方案B换数字音频工作站",
+        "assistant_text": "方案B可以利用免费数字音频工作站改善混音融合度",
+    }])
+    picked = hub.hook_recall(b, "s-opt", "选B，免费开源的这类工具很多")
+    assert "City Pop" in picked["context"]
+    strategy = hub.runtime.db.execute("SELECT strategy_version FROM deliveries ORDER BY id DESC LIMIT 1").fetchone()[0]
+    assert strategy == "recall-v2-context"
+
+    # A standalone unrelated coding command in another session with the same history must NOT drag in City Pop.
+    hub.capture_turns(b, "s-other", [{
+        "user": "三首风格化音乐（City Pop、交响、中国风）怎么重做？",
+        "assistant_text": "可以换数字音频工作站",
+    }])
+    unrelated = hub.hook_recall(b, "s-other", "帮我写个归并排序函数")
+    assert "City Pop" not in unrelated["context"]
+
+
+def test_s5_turn_window_dedup_clarification_bypass_and_emission_compensation(hub, two_agents):
+    a, b = two_agents
+    hub.runtime.set_config("settings", {"recall": {"dedup_turns": 4}})
+    polar_id = hub.remember(a, "支付渠道统一使用 Polar 收款", scope="user", memory_type="decision")["memory_ids"][0]
+
+    t1 = hub.hook_recall(b, "s-dedup", "支付渠道用的哪家")
+    assert polar_id in t1["memory_ids"]
+    # Turn 2: ordinary repeat within dedup_turns -> suppressed
+    t2 = hub.hook_recall(b, "s-dedup", "支付渠道再确认一下")
+    assert t2["context"] == ""
+    # Turn 3: explicit user clarification ("不是说…") -> bypasses dedup to keep context grounded
+    t3 = hub.hook_recall(b, "s-dedup", "不是说不能用 Polar，我的意思是确认它的结算周期")
+    assert polar_id in t3["memory_ids"]
+    # Advance 4 unrelated turns so turn_seq - last_delivered_turn >= 4 -> unlocked again
+    for i in range(4):
+        hub.hook_recall(b, "s-dedup", f"顺便看下第{i}个静态常量命名")
+    t_after_window = hub.hook_recall(b, "s-dedup", "支付渠道用的哪家")
+    assert polar_id in t_after_window["memory_ids"]
+
+    # Revise the already-delivered memory -> next turn emits an explicit [更正] compensation notice once
+    rev = hub.correct(polar_id, "支付渠道改为 Stripe 收款")
+    comp_turn = hub.hook_recall(b, "s-dedup", "帮我看下目录结构")
+    assert f"[更正] 本会话此前提供的记忆 #{polar_id} 已更新为：支付渠道改为 Stripe 收款" in comp_turn["context"]
+    assert rev.memory_id in comp_turn["memory_ids"]
+    # Subsequent turn does not repeat the compensation notice
+    next_turn = hub.hook_recall(b, "s-dedup", "再看下日志格式")
+    assert "[更正]" not in next_turn["context"]
+
+    # Deprecate the delivered memory -> next turn emits deprecation compensation once
+    hub.deprecate(polar_id, reason="业务线停用")
+    dep_turn = hub.hook_recall(b, "s-dedup", "继续整理配置")
+    assert f"[更正] 本会话此前提供的记忆 #{polar_id} 已被弃用" in dep_turn["context"]
+    assert "[更正]" not in hub.hook_recall(b, "s-dedup", "继续下一步")["context"]
+
+
+def test_s5_disconnect_rolls_back_delivery_and_pending_context(hub, two_agents):
+    a, b = two_agents
+    polar_id = hub.remember(a, "支付渠道统一使用 Polar 收款", scope="user", memory_type="decision")["memory_ids"][0]
+
+    uncommitted = hub.hook_recall(b, "s-disc", "支付渠道用的哪家", commit_delivery=False)
+    assert polar_id in uncommitted["memory_ids"] and "_delivery" in uncommitted
+    hub.rollback_delivery(uncommitted["_delivery"])
+    assert not hub.runtime.delivered_recently(f"{b}|s-disc", 3600)
+    kinds = [r["kind"] for r in hub.runtime.db.execute("SELECT kind FROM events_log")]
+    assert "recall.client_disconnected" in kinds
+    # Next turn still delivers Polar because the disconnected turn was rolled back
+    retried = hub.hook_recall(b, "s-disc", "支付渠道用的哪家")
+    assert polar_id in retried["memory_ids"]
+
+    # Cursor prepare + hook_mid disconnect rollback restores pending_context
+    prep = hub.hook_recall(b, "s-cursor", "支付渠道用的哪家", mode="prepare")
+    assert prep["prepared"] is True
+    mid_uncommitted = hub.hook_mid(b, "s-cursor", commit_delivery=False)
+    assert polar_id in mid_uncommitted["memory_ids"]
+    hub.rollback_delivery(mid_uncommitted["_delivery"])
+    mid_retried = hub.hook_mid(b, "s-cursor")
+    assert polar_id in mid_retried["memory_ids"]
+
+
+def test_s5_draft_vector_backfill_and_paraphrase_recall(hub, two_agents):
+    from test_vectors import enable_fake_vectors
+
+    a, b = two_agents
+    hub.runtime.set_config("settings", {"drafts": {"enabled": True}})
+    enable_fake_vectors(hub)
+    hub.remember(a, "支付方案使用 Polar", scope="user")
+    assert hub.repository.list_memories() == []
+    assert hub.embed_backfill() == 1
+    assert hub.embed_backfill() == 0
+    recalled = hub.hook_recall(b, "s-draft-vec", "收款平台选的谁")
+    assert "[阶段性·事实] 支付方案使用 Polar" in recalled["context"]
+
+
+def test_s6_task_notification_stripped_and_long_paste_does_not_misfire_deep(hub, two_agents, tmp_path):
+    from memhub import hook as hook_mod
+    from memhub.recall import is_deep
+
+    a, b = two_agents
+    hub.remember(a, "安装 ECC 插件任务已完成", scope="user")
+    notif = "<task-notification><task-id>bu5qo813r</task-id><status>completed</status><summary>done</summary></task-notification>"
+    res = hub.hook_recall(b, "s-notif", notif)
+    assert res == {"context": "", "memory_ids": []}
+    assert hub.runtime.get_session_prompt_history(b, "s-notif", 5) == []
+
+    # Hook CLI client also drops pure notification payloads without any HTTP call
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir(parents=True)
+    (agents_dir / "claude.json").write_text(
+        '{"agent_id":"claude@local","kind":"claude","token":"t","hub_url":"http://127.0.0.1:9"}',
+        encoding="utf-8",
+    )
+    assert hook_mod.run("recall", "claude", tmp_path, f'{{"session_id":"s1","prompt":"{notif}"}}') is None
+
+    settings = hub.runtime.settings()
+    assert is_deep("当时登录 401 的原话是怎么说的？", settings) is True
+    assert is_deep("```markdown\n当时原话记录\n```\n帮我格式化上面这段代码块", settings) is False
+    long_report = ("这是一份关于系统架构与性能指标的详细分析报告。" * 20) + "当时系统返回了空列表。" + ("后续还需要继续观察监控曲线与延迟分布。" * 20)
+    assert len(long_report) > 600
+    assert is_deep(long_report, settings) is False
+    assert is_deep(long_report + "\n请帮我查一下这段问题的原始记录和原话", settings) is True
+
+
+def test_s6_neo4j_dynamic_bar_hybrid_rrf_latest_and_polarity_dedup(hub, two_agents):
+    from memhub.defaults import DEFAULTS
+    from memhub.recall import Gate, Recaller, VectorQuery
+
+    a, _ = two_agents
+    # 1. Neo4j graph=True applies the exact same p90 + margin bar as SQLite
+    mems = [_memory(f"m_{i}", f"音乐合成测试记录第{i}条") for i in range(60)]
+    target = _memory("m_target", "独立乐器混响空间定位")
+    marginal = _memory("m_marginal", "边缘噪声泛化向量记录")
+
+    class _GraphStubIndex(_StubIndex):
+        graph = True
+
+        def term_fingerprint(self_inner):
+            return (len(self_inner.memories),)
+
+        def term_documents(self_inner, statuses, known):
+            return [set(terms(m.content)) for m in self_inner.memories], {}
+
+        def entity_counts(self_inner, statuses):
+            return len(self_inner.memories), {}
+
+        def count_recallable_memories(self_inner, spaces, statuses):
+            return len(self_inner.memories)
+
+        def recallable_memories_with_scenes(self_inner, spaces, statuses):
+            return []
+
+        def vector_search(self_inner, vec, spaces, statuses, limit):
+            scored = [(target, 0.56), (marginal, 0.47), *[(m, 0.43) for m in mems]]
+            return scored[:limit]
+
+        def memory_candidates(self_inner, query_terms, spaces, statuses):
+            return []
+
+        def categories_in(self_inner, spaces, statuses):
+            return {}
+
+        def taxonomy_names(self_inner, spaces):
+            return set()
+
+        def recallable_memories(self_inner, spaces, statuses):
+            return list(self_inner.memories)
+
+    gate = Gate.from_settings(DEFAULTS["recall"])
+    vq = VectorQuery(vector=[1.0, 0.0], lookup=lambda m: None)
+    graph_hits = Recaller(_GraphStubIndex([*mems, target, marginal])).search(
+        "空间混响怎么摆位", ["user/shared"], vector=vq, gate=gate
+    )
+    # p90 is 0.43 -> bar = max(0.45, 0.43 + 0.08 = 0.51), so marginal (0.47) is blocked and target (0.56) passes!
+    assert [h.memory.id for h in graph_hits] == ["m_target"]
+
+    # 2. Hybrid RRF (0.6*RRF + 0.4*rel) prevents a marginal core memory from overtaking a high-coverage match
+    for i in range(55):
+        hub.remember(a, f"背景归档条目编号 {i}：日常工程巡检记录", scope="user")
+    strong_id = hub.remember(a, "FluidSynth 钢琴混音器声场母带采样率固定为 48kHz", scope="user", memory_type="decision")["memory_ids"][0]
+    weak_core_id = hub.remember(a, "通用音频采样率基础知识整理", scope="user", memory_type="insight")["memory_ids"][0]
+    weak_core = hub.repository.get_memory(weak_core_id).model_copy(update={"layer": "core"})
+    hub.repository.put_memory(weak_core)
+    hub.index.upsert_memory(weak_core)
+    ranked = hub.recaller.search("FluidSynth 钢琴混音器声场母带采样率是多少", ["user/shared"], gate=gate)
+    assert ranked[0].memory.id == strong_id
+
+    # 3. `is_latest` steep freshness favours 1-day-old decision over 35-day-old decision
+    old_dec = _memory("dec_old", "导出混音母带响度标准为 -16 LUFS", memory_type="decision", age_days=35)
+    new_dec = _memory("dec_new", "导出混音母带响度标准为 -14 LUFS", memory_type="decision", age_days=0.5)
+    for m in (old_dec, new_dec):
+        hub.repository.put_memory(m)
+        hub.index.upsert_memory(m)
+    latest_hits = hub.recaller.search("最新的导出混音母带响度标准是多少", ["user/shared"], gate=Gate())
+    by_id = {h.memory.id: h for h in latest_hits}
+    assert by_id["dec_new"].score > by_id["dec_old"].score * 1.25
+    assert "latest" in by_id["dec_new"].reasons
+
+    # 4. Polarity reversal dedup: newer cancellation suppresses older affirmative twin in the same turn
+    cancel_hit = _hit("m_cancel", 0.92)
+    cancel_hit.memory.content = "取消 Seedream 自动配图生成流程"
+    affirm_hit = _hit("m_affirm", 0.85)
+    affirm_hit.memory.content = "采用 Seedream 自动配图生成流程"
+    p_vecs = {"m_cancel": [0.95, 0.31], "m_affirm": [0.95, 0.31]}
+    deduped = Recaller(None).select_distinct(
+        [cancel_hit, affirm_hit], 5, Gate(dedup_cosine=0.92),
+        VectorQuery(vector=[1.0, 0.0], lookup=lambda m: p_vecs.get(m.id)),
+    )
+    assert [h.memory.id for h in deduped] == ["m_cancel"]
+    assert "covers:m_affirm" in deduped[0].reasons
+
+
+def test_s6_recall_gated_and_explain_cli_and_api(hub, two_agents, monkeypatch, capsys):
+    from memhub import cli
+
+    a, b = two_agents
+    for i in range(55):
+        hub.remember(a, f"独立背景备忘第{i}条：版本归档文件记录", scope="user")
+    target_id = hub.remember(a, "Cordis 框架使用层级时空节点组织长期记忆", scope="user", memory_type="fact")["memory_ids"][0]
+
+    # Default hub.recall stays ungated for explicit broad search
+    assert hub.recall(b, "版本 文件")["items"]
+    # Gated + explain matches online hook_recall behaviour and exposes full diagnostics
+    noisy = hub.recall(b, "你现在是什么模型什么版本", gated=True, explain=True)
+    assert noisy["items"] == []
+    assert "explain" in noisy and noisy["explain"]["query_keys"]["rare"] == []
+
+    explained = hub.recall(b, "Cordis 框架怎么组织长期记忆", gated=True, explain=True)
+    assert explained["items"] and explained["items"][0]["memory"]["id"] == target_id
+    assert "signals" in explained["items"][0] and "cordis" in explained["explain"]["query_keys"]["rare"]
+
+    rc = cli.main(["--home", str(hub.home), "recall", "Cordis 框架怎么组织长期记忆", "--explain"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "专有词(rare)" in out and target_id in out
+
+

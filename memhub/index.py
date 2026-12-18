@@ -450,6 +450,16 @@ class LocalIndex:
         turns = {k: known[k] if k in known else fresh.get(k, set()) for k in keys}
         return [set(json.loads(r["terms"])) for r in memories], {k: t for k, t in turns.items() if t}
 
+    def count_recallable_memories(self, spaces: list[str] | None, statuses: list[str]) -> int:
+        if spaces == [] or not statuses:
+            return 0
+        where, params = f"status IN ({_marks(statuses)})", list(statuses)
+        if spaces is not None:
+            where += f" AND space IN ({_marks(spaces)})"
+            params += spaces
+        with self._lock:
+            return int(self.db.execute(f"SELECT COUNT(*) FROM memories WHERE {where}", params).fetchone()[0])
+
     def recallable_memories(self, spaces: list[str] | None, statuses: list[str]) -> list[Memory]:
         """Memories in the given spaces (all spaces when None) with one of the statuses."""
         if spaces == [] or not statuses:
@@ -461,6 +471,18 @@ class LocalIndex:
         with self._lock:
             rows = self.db.execute(f"SELECT json FROM memories WHERE {where}", params).fetchall()
         return [Memory.model_validate_json(r["json"]) for r in rows]
+
+    def recallable_memories_with_scenes(self, spaces: list[str] | None, statuses: list[str]) -> list[Memory]:
+        """Only recallable memories that carry a non-empty `applies_when` scene."""
+        if spaces == [] or not statuses:
+            return []
+        where, params = f"status IN ({_marks(statuses)}) AND json NOT LIKE '%\"applies_when\":\"\"%'", list(statuses)
+        if spaces is not None:
+            where += f" AND space IN ({_marks(spaces)})"
+            params += spaces
+        with self._lock:
+            rows = self.db.execute(f"SELECT json FROM memories WHERE {where}", params).fetchall()
+        return [m for r in rows if (m := Memory.model_validate_json(r["json"])).applies_when]
 
     def memories_updated_since(self, since: str, statuses: list[str]) -> list[Memory]:
         with self._lock:

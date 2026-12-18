@@ -14,8 +14,9 @@ DEFAULTS: dict[str, Any] = {
         "max_chars": 2400,
         # Lexical relevance (0..1) an item needs before it is injected.
         "min_relevance": 0.18,
-        # The same memory is not injected twice into one session within this window.
+        # The same memory is not injected twice into one session within this window (or turn span).
         "dedup_hours": 24,
+        "dedup_turns": 8,
         "raw_items": 2,
         "deep_max_chars": 6000,
         "deep_triggers": [
@@ -51,8 +52,9 @@ DEFAULTS: dict[str, Any] = {
         # `gate_veto_cosine` is cross-domain homonym noise ("3D 渲染" vs "MIDI 渲染") and is vetoed. 0 disables.
         "gate_veto_cosine": 0.35,
         "gate_unconfirmed_coverage": 0.35,
-        # Rank fusion: each route ranks on its own, then weighted RRF orders the candidates.
+        # Rank fusion: each route ranks on its own, then weighted RRF blended with relevance orders candidates.
         "rrf_enabled": True,
+        "rrf_alpha": 0.6,
         "route_weights": {"lexical": 1.0, "vector": 1.0, "graph": 0.8, "time": 0.8, "rewrite": 0.7,
                           "category": 0.8, "scene": 0.8, "signature": 1.0},
         # Routes over write-time understanding: the categories a question names (阿莫西林 → 青霉素类),

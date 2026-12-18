@@ -30,11 +30,12 @@ from .neo4jd import Neo4jRuntime
 from .models import (NOT_RECALLED_CLAIMS, RECALLABLE, AgentProfile, EventReceipt, Memory, MemoryStatus, SourceEvent, iso_now, stable_id,
                      utcnow)
 from .projects import ProjectRegistry
-from .query_rewrite import rewrite_queries, should_rewrite
+from .query_rewrite import is_clarification, needs_session_context, rewrite_queries, should_rewrite
 from .drafts import DraftStore
 from .entities import link, normalize
-from .recall import (Gate, Hit, Recaller, TopicFocus, VectorQuery, correction_line, draft_line, episode_line, evidence_block,
-                     fit, fit_blocks, is_deep, memory_line, raw_line, relation_line, rewrite_weights, rrf_merge, wrap)
+from .recall import (CORRECTION_VERBS, Gate, Hit, Recaller, TopicFocus, VectorQuery, compensation_line, correction_line,
+                     draft_line, episode_line, evidence_block, fit, fit_blocks, is_deep, memory_line, raw_line,
+                     relation_line, rewrite_weights, rrf_merge, wrap)
 from .understood_routes import NARROW_CATEGORY_MEMORIES, mentioned
 from .repository import GitMemoryRepository, SyncConflict, public_remote
 from .runtime import RuntimeStore
@@ -168,6 +169,24 @@ class MemoryHub:
         def scene_missing(memory: Memory) -> bool:
             return bool(memory.applies_when) and self.embedder.cached(memory.applies_when) is None
 
+        def backfill_drafts(current_calls: int) -> int:
+            if current_calls >= limit or not self.cognition.drafting():
+                return current_calls
+            for draft in self.drafts.pending(kind="memory"):
+                if current_calls >= limit:
+                    break
+                dm = draft.memory
+                if dm is None or not allowed(dm):
+                    continue
+                try:
+                    if lookup(dm) is None:
+                        self.embedder.embed_memory(dm)
+                        current_calls += 1
+                except Exception as exc:
+                    self.runtime.audit("embedding.failed", {"stage": "drafts", "error": f"{type(exc).__name__}: {exc}"[:200]})
+                    break
+            return current_calls
+
         if not self.index.graph:
             for memory in self.index.recallable_memories(None, statuses):
                 if calls >= limit:
@@ -184,7 +203,7 @@ class MemoryHub:
                 except Exception as exc:
                     self.runtime.audit("embedding.failed", {"error": f"{type(exc).__name__}: {exc}"[:200]})
                     break
-            return calls
+            return backfill_drafts(calls)
         model, dims = self.embedder.model_id(), self.embedder.dimensions
         # A memory waiting for a local-only vector must not block the rest of the queue: ask the
         # index only for policies this embedder may serve, then re-check each memory body.
@@ -217,7 +236,7 @@ class MemoryHub:
                 self.index.set_memory_vectors(vectors, model, dims)
             if len(vectors) < len(missing) or calls >= limit:
                 break
-        return calls
+        return backfill_drafts(calls)
 
     def _recall_vector(self, text: str, embed_mode: str, wait: float,
                        context: dict[str, str]) -> tuple[VectorQuery | None, Any]:
@@ -270,21 +289,23 @@ class MemoryHub:
         return strip_memory_context(" ".join(parts)).strip()
 
     def _with_session_context(self, prompt: str, agent_id: str, session_id: str, spaces: list[str], seen: set[str],
-                              hits: list[Hit], rs: dict[str, Any]) -> tuple[list[Hit], bool]:
-        """For look-backs and references, also search with the recent turns and use them to fill free slots.
+                              hits: list[Hit], rs: dict[str, Any], *, keys=None,
+                              focus: TopicFocus | None = None) -> tuple[list[Hit], bool]:
+        """For look-backs, option picks ("选B") and conversational follow-ups, search with recent turns too.
 
         Context words vouch for the session's topic, not for this question, so what they find never
         displaces what the question itself matched. No model is called."""
-        if not should_rewrite(prompt):
+        gate = self._gate(rs)
+        own = keys if keys is not None else self.recaller.query_keys(prompt, gate, spaces)
+        rare_count = len(own.rare) if own is not None else 0
+        if not needs_session_context(prompt, rare_count, CONTEXT_OWN_TOPIC_KEYS):
             return hits, False
         query = self._session_context_query(agent_id, session_id, spaces, rs)
         if not query:
             return hits, False
-        gate = self._gate(rs)
         extra = self.recaller.search(f"{prompt} {query}"[:4000], spaces, limit=rs["max_items"],
-                                     min_relevance=rs["min_relevance"], exclude=seen, gate=gate)
-        own = self.recaller.query_keys(prompt, gate)
-        if own is not None and len(own.rare) >= CONTEXT_OWN_TOPIC_KEYS:
+                                     min_relevance=rs["min_relevance"], exclude=seen, gate=gate, focus=focus)
+        if own is not None and rare_count >= CONTEXT_OWN_TOPIC_KEYS:
             # The prompt names its own subject and only mentions "之前" in passing: the previous turns'
             # topics are not what it asks about, so context may only add what the prompt itself matches.
             extra = [h for h in extra if own.matches(set(terms(h.memory.searchable_text())), gate.min_coverage)]
@@ -571,8 +592,101 @@ class MemoryHub:
                 categories.update(normalize(c) for c in mentioned(snippet, narrow))
         return TopicFocus(frozenset(subpath_terms), frozenset(entities), frozenset(categories))
 
+    def _memory_state_token(self, memory: Memory, drafting: bool) -> str:
+        draft_part = ""
+        if drafting:
+            corr = self.drafts.corrections([memory.id]).get(memory.id, [])
+            if corr:
+                draft_part = corr[-1].id
+        return f"{memory.status.value}:{memory.revision}:{memory.status_reason}:{draft_part}"
+
+    def _replacement_memory(self, mem: Memory, spaces: list[str]) -> Memory | None:
+        m = re.search(r"\b(mem_[A-Za-z0-9_]+)\b", mem.status_reason or "")
+        if m:
+            rep = self.repository.get_memory(m.group(1))
+            if rep is not None and rep.space in spaces:
+                return rep
+        for candidate in self.repository.list_memories():
+            if candidate.space not in spaces or candidate.status not in RECALLABLE:
+                continue
+            if any(r.type == "supersedes" and r.target_id == mem.id for r in candidate.relations):
+                return candidate
+        return None
+
+    def _session_state_and_compensations(
+        self, key: str, within_seconds: float, spaces: list[str], drafting: bool
+    ) -> tuple[dict[str, str], list[tuple[str, str, str]], dict[str, str]]:
+        """Inspect memories already delivered in this session to unlock revised ones and emit compensation notices."""
+        records = self.runtime.delivered_records(key, within_seconds)
+        current_states: dict[str, str] = {}
+        notices: list[tuple[str, str, str]] = []  # (old_mid, line, new_mid_if_any)
+        compensated_updates: dict[str, str] = {}
+        for mid, info in records.items():
+            if not mid.startswith("mem_"):
+                continue
+            mem = self.repository.get_memory(mid)
+            if mem is None or mem.space not in spaces:
+                continue
+            corr_drafts = self.drafts.corrections([mid]).get(mid, []) if drafting else []
+            latest_draft = corr_drafts[-1] if corr_drafts else None
+            draft_part = latest_draft.id if latest_draft else ""
+            token = f"{mem.status.value}:{mem.revision}:{mem.status_reason}:{draft_part}"
+            current_states[mid] = token
+            prev_comp = info["compensated_token"]
+            if not prev_comp or token == prev_comp:
+                continue
+            if mem.status == MemoryStatus.deprecated:
+                notices.append((mid, compensation_line(mid, "deprecated", mem.status_reason), ""))
+                compensated_updates[mid] = token
+            elif mem.status == MemoryStatus.superseded:
+                rep = self._replacement_memory(mem, spaces)
+                if rep is not None:
+                    notices.append((mid, compensation_line(mid, "updated", rep.content, rep.id), rep.id))
+                else:
+                    notices.append((mid, compensation_line(mid, "deprecated", mem.status_reason or "已被新记录替代"), ""))
+                compensated_updates[mid] = token
+            elif latest_draft is not None and not prev_comp.endswith(f":{latest_draft.id}"):
+                verb = CORRECTION_VERBS.get(latest_draft.op, "改为")
+                detail = verb if (latest_draft.op == "deprecate" or latest_draft.memory is None) \
+                    else f"{verb}：{latest_draft.memory.content}"
+                notices.append((mid, compensation_line(mid, "draft", detail, latest_draft.id), latest_draft.id))
+                compensated_updates[mid] = token
+            elif f"{mem.status.value}:{mem.revision}:" != ":".join(prev_comp.split(":")[:2]) + ":":
+                notices.append((mid, compensation_line(mid, "updated", mem.content, mem.id), mem.id))
+                compensated_updates[mid] = token
+        return current_states, notices, compensated_updates
+
+    def commit_delivery(self, plan: dict[str, Any] | None) -> None:
+        """Persist delivery state once the response is confirmed deliverable to the client."""
+        if not plan:
+            return
+        key = plan["key"]
+        ids = plan.get("ids") or []
+        if ids:
+            self.runtime.mark_delivered(key, ids, turn_seq=int(plan.get("turn_seq", 0)),
+                                        state_tokens=plan.get("state_tokens"))
+        if plan.get("compensated"):
+            self.runtime.mark_compensated(key, plan["compensated"])
+        if plan.get("log"):
+            log_args = plan["log"]
+            self.runtime.log_delivery(log_args["agent_id"], log_args["session_id"], log_args["query"],
+                                      ids, log_args["strategy"])
+
+    def rollback_delivery(self, plan: dict[str, Any] | None) -> None:
+        """Undo side effects when the hook client timed out or disconnected before receiving the payload."""
+        if not plan:
+            return
+        if plan.get("pending_row_ids"):
+            self.runtime.restore_pending_context(plan["pending_row_ids"])
+        self.runtime.audit("recall.client_disconnected", {
+            "agent_id": plan.get("agent_id", ""),
+            "session_id": plan.get("session_id", ""),
+            "memory_ids": plan.get("ids") or [],
+        })
+
     # ------------------------------------------------------------------ per-turn hooks
-    def hook_recall(self, agent_id: str, session_id: str, prompt: str, cwd: str = "", mode: str = "inject") -> dict[str, Any]:
+    def hook_recall(self, agent_id: str, session_id: str, prompt: str, cwd: str = "", mode: str = "inject", *,
+                    commit_delivery: bool = True) -> dict[str, Any]:
         started = time.monotonic()
         settings = self.runtime.settings()
         rs = settings["recall"]
@@ -582,12 +696,21 @@ class MemoryHub:
         self._touch(agent_id, "recall")
         # Keep the turn's question: Stop hooks may only carry the final answer, and the
         # pair is what makes a complete turn without parsing any harness-specific log.
-        self.runtime.set_session_prompt(agent_id, session_id, prompt, cwd)
+        turn_seq = self.runtime.set_session_prompt(agent_id, session_id, prompt, cwd)
         project = self._project(cwd)
         spaces = self.spaces_for(agent_id, project.space if project else "")
         key = f"{agent_id}|{session_id}"
         deep = is_deep(prompt, settings)
-        seen = set() if deep else self.runtime.delivered_recently(key, rs["dedup_hours"] * 3600)
+        clarify = is_clarification(prompt)
+        drafting = self.cognition.drafting()
+        within_sec = float(rs["dedup_hours"]) * 3600
+        current_states, comp_notices, comp_updates = self._session_state_and_compensations(
+            key, within_sec, spaces, drafting
+        )
+        seen = set() if (deep or clarify) else self.runtime.delivered_recently(
+            key, within_sec, current_turn=turn_seq, max_turns=int(rs.get("dedup_turns", 8)),
+            current_states=current_states,
+        )
         policy = self.projects.embedding_policy(cwd)
         embed_mode = self._embedding_mode(policy)
         sh = settings["session_history"]
@@ -608,7 +731,8 @@ class MemoryHub:
         keys = self.recaller.query_keys(prompt[:4000], gate, spaces)  # once per turn, shared by every route below
         hits = self.recaller.search(prompt[:4000], spaces, limit=rs["max_items"], min_relevance=rs["min_relevance"],
                                     exclude=seen, vector=vector, gate=gate, keys=keys, focus=focus)
-        hits, contextual = self._with_session_context(prompt, agent_id, session_id, spaces, seen, hits, rs)
+        hits, contextual = self._with_session_context(prompt, agent_id, session_id, spaces, seen, hits, rs,
+                                                      keys=keys, focus=focus)
 
         if pending is not None:
             pending.add_done_callback(lambda f: self._late_vector_recall(f, agent_id, session_id, prompt, spaces))
@@ -632,28 +756,39 @@ class MemoryHub:
             # Session context and rewritten queries search separately and can bring back a repeat.
             lookup = vector or (VectorQuery(None, self.embedder.memory_lookup()) if self.embedder.configured() else None)
             hits = self.recaller.select_distinct(hits, int(rs["max_items"]), gate, lookup)
-        # Each memory travels with its evidence; then processes and relations; then raw turns.
+        # Emit explicit compensation notices first when earlier session memories were revised/deprecated.
         blocks: list[list[str]] = []
         owner: dict[str, str] = {}
+        comp_line_to_old: dict[str, str] = {}
+        replaced_ids: set[str] = set()
+        for old_mid, comp_line, new_mid in comp_notices:
+            blocks.append([comp_line])
+            comp_line_to_old[comp_line] = old_mid
+            if new_mid:
+                owner[comp_line] = new_mid
+                replaced_ids.add(new_mid)
+        if replaced_ids:
+            hits = [h for h in hits if h.memory.id not in replaced_ids]
+        # Each memory travels with its evidence; then processes and relations; then raw turns.
         structure = self._structure_lines(prompt[:4000], spaces, seen, gate, keys)
         attach = AttachPolicy.from_settings(rs) if not deep else None
         shown = {item_id for _, item_id in structure} | seen
-        drafting = self.cognition.drafting()
         corrections = self.drafts.corrections(h.memory.id for h in hits) if drafting else {}
         for rank, hit in enumerate(hits):
             line = memory_line(hit.memory)
             owner[line] = hit.memory.id
-            pending = [correction_line(d.op, d.memory) for d in corrections.get(hit.memory.id, [])[-1:]]
+            pending_corr = [correction_line(d.op, d.memory) for d in corrections.get(hit.memory.id, [])[-1:]]
             if deep:
                 extra = evidence_block(hit.memory, self.recaller.raw_evidence(hit.memory, spaces), allow_missing=False)
-            elif attach is not None and rank < attach.items and not pending:
+            elif attach is not None and rank < attach.items and not pending_corr:
                 extra = self._attachment(hit.memory, spaces, attach, prompt, shown)
             else:
                 extra = []
-            blocks.append([line, *pending, *extra])
+            blocks.append([line, *pending_corr, *extra])
         if drafting:
             # Today's drafts follow the formal memories: staged conclusions, settled by the night.
-            for line, draft_id in self._draft_lines(prompt[:4000], spaces, seen, gate, keys, hits, rs):
+            for line, draft_id in self._draft_lines(prompt[:4000], spaces, seen | replaced_ids, gate, keys, hits, rs,
+                                                    vector=vector):
                 owner[line] = draft_id
                 blocks.append([line])
         for line, item_id in structure:
@@ -663,7 +798,11 @@ class MemoryHub:
         raws = [e for e in raws if e.session_id != session_id][: (3 if deep else rs["raw_items"])]
         blocks.extend([raw_line(e, 600 if deep else 160)] for e in raws)
         lines = fit_blocks(blocks, rs["deep_max_chars"] if deep else rs["max_chars"])
-        ids = [owner[line] for line in lines if line in owner]
+        ids = list(dict.fromkeys(owner[line] for line in lines if line in owner))
+        emitted_comps = {
+            old_mid: comp_updates[old_mid]
+            for line in lines if (old_mid := comp_line_to_old.get(line)) and old_mid in comp_updates
+        }
         if gate.enabled and not lines:
             # Nothing here is related to the question; saying nothing beats misleading the Agent.
             self._audit_abstained(prompt, agent_id, session_id, spaces, keys, vector, deep, bool(seen))
@@ -677,14 +816,28 @@ class MemoryHub:
             # Cursor has not injected anything yet. hook_mid records delivery only
             # for memories that survive its final context budget.
             return {"context": "", "prepared": bool(lines), "memory_ids": ids}
-        self.runtime.mark_delivered(key, ids)
+        state_tokens: dict[str, str] = {}
+        for mid in ids:
+            if mid.startswith("mem_") and (m := self.repository.get_memory(mid)) is not None:
+                state_tokens[mid] = self._memory_state_token(m, drafting)
         strategy = "recall-v2" + ("-context" if contextual else "") + ("-rewrite" if rewritten else "") + ("-deep" if deep else "")
-        self.runtime.log_delivery(agent_id, session_id, truncate(prompt, 500), ids, strategy)
-        return {"context": wrap(lines), "memory_ids": ids, "deep": deep, "project": project.name if project else ""}
+        plan = {
+            "key": key, "agent_id": agent_id, "session_id": session_id, "ids": ids,
+            "turn_seq": turn_seq, "state_tokens": state_tokens, "compensated": emitted_comps,
+            "log": {"agent_id": agent_id, "session_id": session_id, "query": truncate(prompt, 500), "strategy": strategy},
+        }
+        result: dict[str, Any] = {
+            "context": wrap(lines), "memory_ids": ids, "deep": deep, "project": project.name if project else "",
+        }
+        if commit_delivery:
+            self.commit_delivery(plan)
+        else:
+            result["_delivery"] = plan
+        return result
 
     def _draft_lines(self, prompt: str, spaces: list[str], seen: set[str], gate: Gate, keys, hits: list[Hit],
-                     rs: dict[str, Any]) -> list[tuple[str, str]]:
-        """Pending drafts the question's words carry, as (line, draft id); gated like the formal memories."""
+                     rs: dict[str, Any], vector: VectorQuery | None = None) -> list[tuple[str, str]]:
+        """Pending drafts matched by rare words or cached vectors, gated with the same semantic veto as formal memories."""
         limit = int(self.runtime.settings()["drafts"]["recall_items"])
         if keys is not None and gate.enabled:
             score = lambda words: keys.coverage(words) if keys.matches(words, gate.min_coverage) else None
@@ -692,13 +845,35 @@ class MemoryHub:
             score = lambda words: keys.coverage(words) or None
         else:
             score = None
+        ranked_drafts: dict[str, tuple[Any, float, bool]] = {}
+        for draft, lex_val in self.drafts.search(prompt, spaces, limit * 3, score, float(rs["min_relevance"])):
+            ranked_drafts[draft.id] = (draft, lex_val, False)
+        if vector is not None and vector.lookup is not None:
+            vec_bar = gate.min_cosine if gate.enabled else vector.min_similarity
+            for draft in self.drafts.pending(spaces, "memory"):
+                dm = draft.memory
+                if dm is None:
+                    continue
+                sim = vector.similarity(dm)
+                if sim >= vec_bar:
+                    vrel = vector.scale(sim)
+                    prev = ranked_drafts.get(draft.id)
+                    ranked_drafts[draft.id] = (draft, max(vrel, prev[1] if prev else 0.0), True)
+        ordered = sorted(ranked_drafts.values(), key=lambda item: (-item[1], -item[0].created_at.timestamp(), item[0].id))
         formal = {h.memory.id for h in hits}
         out: list[tuple[str, str]] = []
-        for draft, _ in self.drafts.search(prompt, spaces, limit * 3, score, float(rs["min_relevance"])):
+        for draft, rel_val, vec_vouched in ordered:
             memory = draft.memory
             if (memory is None or draft.id in seen or memory.id in formal or memory.claim in NOT_RECALLED_CLAIMS
                     or memory.status not in RECALLABLE):
                 continue
+            if (gate.enabled and gate.veto_cosine > 0 and not vec_vouched
+                    and rel_val < gate.unconfirmed_coverage and vector is not None and vector.lookup is not None):
+                from .embeddings import dot
+
+                stored = vector.lookup(memory)
+                if stored is not None and dot(vector.vector, stored) < gate.veto_cosine:
+                    continue
             formal.add(memory.id)  # a memory drafted twice today is shown once, newest wording first
             out.append((draft_line(memory, draft.id), draft.id))
             if len(out) >= limit:
@@ -772,18 +947,39 @@ class MemoryHub:
             out += [(relation_line(r, names), r.id) for r in relations]
         return out
 
-    def hook_mid(self, agent_id: str, session_id: str) -> dict[str, Any]:
+    def hook_mid(self, agent_id: str, session_id: str, *, commit_delivery: bool = True) -> dict[str, Any]:
         key = f"{agent_id}|{session_id}"
-        texts = self.runtime.take_pending_context(key)
+        rows = self.runtime.take_pending_context_rows(key)
+        row_ids = [rid for rid, _ in rows]
+        texts = [text for _, text in rows]
         # Late vector and late rewrite results can find the same memory; inject it once.
         unique = dict.fromkeys(line for text in texts for line in text.splitlines() if line.strip())
         lines = fit(list(unique), self.runtime.settings()["recall"]["max_chars"])
-        memory_pattern = re.compile(r"^- \[(?!尚未整理\])[^\n]*（[^\n]*）#([A-Za-z0-9_]+)\s*$")
-        ids = [match.group(1) for line in lines if (match := memory_pattern.match(line))]
-        self.runtime.mark_delivered(key, ids)
-        if ids:
-            self.runtime.log_delivery(agent_id, session_id, "", ids, "recall-v2-prepared")
-        return {"context": wrap(lines), "memory_ids": ids}
+        memory_pattern = re.compile(r"#([A-Za-z0-9_]+)\s*$")
+        ids = list(dict.fromkeys(
+            match.group(1) for line in lines
+            if not line.startswith("- [尚未整理]") and (match := memory_pattern.search(line))
+        ))
+        turn_seq = self.runtime.session_turn_seq(agent_id, session_id)
+        drafting = self.cognition.drafting()
+        state_tokens = {
+            mid: self._memory_state_token(m, drafting)
+            for mid in ids if mid.startswith("mem_") and (m := self.repository.get_memory(mid)) is not None
+        }
+        prompt_info = self.runtime.get_session_prompt(agent_id, session_id)
+        query_preview = truncate(prompt_info["prompt"], 500) if prompt_info else ""
+        plan = {
+            "key": key, "agent_id": agent_id, "session_id": session_id, "ids": ids,
+            "turn_seq": turn_seq, "state_tokens": state_tokens, "pending_row_ids": row_ids,
+            "log": {"agent_id": agent_id, "session_id": session_id, "query": query_preview,
+                    "strategy": "recall-v2-prepared"} if ids else None,
+        }
+        result: dict[str, Any] = {"context": wrap(lines), "memory_ids": ids}
+        if commit_delivery:
+            self.commit_delivery(plan)
+        else:
+            result["_delivery"] = plan
+        return result
 
     def hook_start(self, agent_id: str, session_id: str, cwd: str = "") -> dict[str, Any]:
         today = datetime.now().date().isoformat()
@@ -1039,23 +1235,58 @@ class MemoryHub:
         result.update({"shared": sync_remote, "privacy": privacy})
         return result
 
-    def recall(self, agent_id: str, query: str, cwd: str = "", limit: int = 10, session_id: str = "") -> dict[str, Any]:
+    def recall(self, agent_id: str, query: str, cwd: str = "", limit: int = 10, session_id: str = "", *,
+               gated: bool = False, explain: bool = False) -> dict[str, Any]:
         project = self._project(cwd)
         spaces = self.spaces_for(agent_id, project.space if project else "")
-        hits = self.recaller.search(query, spaces, limit=limit, min_relevance=0.05,
-                                    vector=self._vector_for_text(query, self.projects.embedding_policy(cwd)))
+        rs = self.runtime.settings()["recall"]
+        use_gate = bool(gated or explain)
+        gate = self._gate(rs) if use_gate else Gate()
+        min_rel = float(rs["min_relevance"]) if use_gate else 0.05
+        focus = self._topic_focus(agent_id, session_id, spaces, cwd, project, gate) if use_gate else None
+        keys = self.recaller.query_keys(query[:4000], gate, spaces) if gate.rarity else None
+        vector = self._vector_for_text(query, self.projects.embedding_policy(cwd))
+        diagnostics: dict[str, Any] | None = {} if explain else None
+        hits = self.recaller.search(query, spaces, limit=limit, min_relevance=min_rel,
+                                    vector=vector, gate=gate, keys=keys, focus=focus,
+                                    diagnostics=diagnostics)
         lines = [memory_line(h.memory) for h in hits]
         if self.cognition.drafting():
-            lines += [line for line, _ in self._draft_lines(query, spaces, set(), Gate(), None, hits,
-                                                            self.runtime.settings()["recall"])]
-        lines += [line for line, _ in self._structure_lines(query, spaces, set())]
-        self.runtime.log_delivery(agent_id, session_id, truncate(query, 500), [h.memory.id for h in hits], "recall-v2-api")
-        return {
-            "items": [{"memory": h.memory.model_dump(mode="json"), "score": round(h.score, 4), "relevance": round(h.relevance, 4),
-                       "reasons": h.reasons} for h in hits],
+            lines += [line for line, _ in self._draft_lines(query, spaces, set(), gate, keys, hits, rs, vector=vector)]
+        lines += [line for line, _ in self._structure_lines(query, spaces, set(), gate if use_gate else None, keys)]
+        self.runtime.log_delivery(agent_id, session_id, truncate(query, 500), [h.memory.id for h in hits],
+                                  "recall-v2-api-gated" if use_gate else "recall-v2-api")
+        hit_metrics = (diagnostics or {}).get("hit_metrics", {})
+        items = []
+        for h in hits:
+            entry: dict[str, Any] = {
+                "memory": h.memory.model_dump(mode="json"),
+                "score": round(h.score, 4),
+                "relevance": round(h.relevance, 4),
+                "reasons": h.reasons,
+            }
+            if explain:
+                entry["signals"] = h.signals
+                entry.update(hit_metrics.get(h.memory.id, {}))
+            items.append(entry)
+        out: dict[str, Any] = {
+            "items": items,
             "context": wrap(lines), "query": query, "project": project.name if project else "",
             "index_generation": self.index.generation,
         }
+        if explain and diagnostics is not None:
+            out["explain"] = {
+                "spaces": spaces,
+                "project": project.name if project else "",
+                "focus": {
+                    "subpath_terms": sorted(focus.subpath_terms) if focus else [],
+                    "entities": sorted(focus.entities) if focus else [],
+                    "categories": sorted(focus.categories) if focus else [],
+                },
+                "vector_available": vector is not None,
+                **{k: v for k, v in diagnostics.items() if k != "hit_metrics"},
+            }
+        return out
 
     def memory_detail(self, memory_id: str) -> dict[str, Any] | None:
         memory = self.repository.get_memory(memory_id)

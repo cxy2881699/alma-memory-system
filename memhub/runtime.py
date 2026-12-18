@@ -106,6 +106,16 @@ class RuntimeStore:
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
         if "owner_pid" not in columns:
             self.db.execute("ALTER TABLE jobs ADD COLUMN owner_pid INTEGER")
+        sm_columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_memories)")}
+        if "turn_seq" not in sm_columns:
+            self.db.execute("ALTER TABLE session_memories ADD COLUMN turn_seq INTEGER NOT NULL DEFAULT 0")
+        if "state_token" not in sm_columns:
+            self.db.execute("ALTER TABLE session_memories ADD COLUMN state_token TEXT NOT NULL DEFAULT ''")
+        if "compensated_token" not in sm_columns:
+            self.db.execute("ALTER TABLE session_memories ADD COLUMN compensated_token TEXT NOT NULL DEFAULT ''")
+        sp_columns = {row[1] for row in self.db.execute("PRAGMA table_info(session_prompts)")}
+        if "turn_seq" not in sp_columns:
+            self.db.execute("ALTER TABLE session_prompts ADD COLUMN turn_seq INTEGER NOT NULL DEFAULT 0")
         self.db.commit()
         try:
             self.path.chmod(0o600)
@@ -219,22 +229,62 @@ class RuntimeStore:
         return ""
 
     # ------------------------------------------------------------------ per-session delivery
-    def delivered_recently(self, session_key: str, within_seconds: float) -> set[str]:
+    def delivered_records(self, session_key: str, within_seconds: float) -> dict[str, dict[str, Any]]:
         cutoff = time.time() - within_seconds
         rows = self.db.execute(
-            "SELECT memory_id FROM session_memories WHERE session_key=? AND delivered_at>=?", (session_key, cutoff)
+            "SELECT memory_id, delivered_at, turn_seq, state_token, compensated_token "
+            "FROM session_memories WHERE session_key=? AND delivered_at>=?",
+            (session_key, cutoff),
         ).fetchall()
-        return {r["memory_id"] for r in rows}
+        return {
+            r["memory_id"]: {
+                "delivered_at": float(r["delivered_at"]),
+                "turn_seq": int(r["turn_seq"] or 0),
+                "state_token": str(r["state_token"] or ""),
+                "compensated_token": str(r["compensated_token"] or ""),
+            }
+            for r in rows
+        }
 
-    def mark_delivered(self, session_key: str, memory_ids: list[str]) -> None:
+    def delivered_recently(self, session_key: str, within_seconds: float, *,
+                           current_turn: int | None = None, max_turns: int = 0,
+                           current_states: dict[str, str] | None = None) -> set[str]:
+        records = self.delivered_records(session_key, within_seconds)
+        out: set[str] = set()
+        for mid, info in records.items():
+            if current_turn is not None and max_turns > 0 and info["turn_seq"] > 0:
+                if (current_turn - info["turn_seq"]) >= max_turns:
+                    continue
+            if current_states is not None and mid in current_states and info["state_token"]:
+                if current_states[mid] != info["state_token"]:
+                    continue
+            out.add(mid)
+        return out
+
+    def mark_delivered(self, session_key: str, memory_ids: list[str], *,
+                       turn_seq: int = 0, state_tokens: dict[str, str] | None = None) -> None:
         if not memory_ids:
             return
         now = time.time()
+        tokens = state_tokens or {}
         with self._lock:
             self.db.executemany(
-                "INSERT INTO session_memories(session_key,memory_id,delivered_at) VALUES(?,?,?) "
-                "ON CONFLICT(session_key,memory_id) DO UPDATE SET delivered_at=excluded.delivered_at",
-                [(session_key, m, now) for m in memory_ids],
+                "INSERT INTO session_memories(session_key,memory_id,delivered_at,turn_seq,state_token,compensated_token) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(session_key,memory_id) DO UPDATE SET "
+                "delivered_at=excluded.delivered_at, turn_seq=excluded.turn_seq, "
+                "state_token=CASE WHEN excluded.state_token<>'' THEN excluded.state_token ELSE session_memories.state_token END, "
+                "compensated_token=CASE WHEN excluded.compensated_token<>'' THEN excluded.compensated_token ELSE session_memories.compensated_token END",
+                [(session_key, m, now, int(turn_seq), tokens.get(m, ""), tokens.get(m, "")) for m in memory_ids],
+            )
+            self.db.commit()
+
+    def mark_compensated(self, session_key: str, compensated: dict[str, str]) -> None:
+        if not compensated:
+            return
+        with self._lock:
+            self.db.executemany(
+                "UPDATE session_memories SET compensated_token=? WHERE session_key=? AND memory_id=?",
+                [(tok, session_key, mid) for mid, tok in compensated.items()],
             )
             self.db.commit()
 
@@ -243,7 +293,7 @@ class RuntimeStore:
             self.db.execute("INSERT INTO pending_context(session_key,text,created_at) VALUES(?,?,?)", (session_key, text, time.time()))
             self.db.commit()
 
-    def take_pending_context(self, session_key: str, max_age_seconds: float = 3600) -> list[str]:
+    def take_pending_context_rows(self, session_key: str, max_age_seconds: float = 3600) -> list[tuple[int, str]]:
         with self._lock:
             try:
                 # A write transaction makes the read-and-mark operation exclusive
@@ -262,22 +312,44 @@ class RuntimeStore:
             except Exception:
                 self.db.rollback()
                 raise
-        return [r["text"] for r in rows]
+        return [(int(r["id"]), str(r["text"])) for r in rows]
 
-    # ------------------------------------------------------------------ session prompts
-    def set_session_prompt(self, agent_id: str, session_id: str, prompt: str, cwd: str = "") -> None:
-        """Remember what the user just asked, so a Stop hook that only carries the final
-        assistant message can still be paired into a complete turn."""
-        if not session_id or not prompt:
+    def restore_pending_context(self, row_ids: list[int]) -> None:
+        if not row_ids:
             return
         with self._lock:
             self.db.execute(
-                "INSERT INTO session_prompts(key,agent_id,session_id,prompt,cwd,updated_at) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET agent_id=excluded.agent_id,session_id=excluded.session_id,"
-                "prompt=excluded.prompt,cwd=excluded.cwd,updated_at=excluded.updated_at",
-                (f"{agent_id}|{session_id}", agent_id, session_id, prompt, cwd, time.time()),
+                f"UPDATE pending_context SET taken_at=NULL WHERE id IN ({','.join('?' * len(row_ids))})",
+                row_ids,
             )
             self.db.commit()
+
+    def take_pending_context(self, session_key: str, max_age_seconds: float = 3600) -> list[str]:
+        return [text for _, text in self.take_pending_context_rows(session_key, max_age_seconds)]
+
+    # ------------------------------------------------------------------ session prompts
+    def set_session_prompt(self, agent_id: str, session_id: str, prompt: str, cwd: str = "") -> int:
+        """Remember what the user just asked, increment the session's turn counter, and return it."""
+        if not session_id or not prompt:
+            return 0
+        key = f"{agent_id}|{session_id}"
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO session_prompts(key,agent_id,session_id,prompt,cwd,updated_at,turn_seq) VALUES(?,?,?,?,?,?,1) "
+                "ON CONFLICT(key) DO UPDATE SET agent_id=excluded.agent_id,session_id=excluded.session_id,"
+                "prompt=excluded.prompt,cwd=excluded.cwd,updated_at=excluded.updated_at,"
+                "turn_seq=session_prompts.turn_seq+1",
+                (key, agent_id, session_id, prompt, cwd, time.time()),
+            )
+            row = self.db.execute("SELECT turn_seq FROM session_prompts WHERE key=?", (key,)).fetchone()
+            self.db.commit()
+        return int(row["turn_seq"]) if row else 1
+
+    def session_turn_seq(self, agent_id: str, session_id: str) -> int:
+        if not session_id:
+            return 0
+        row = self.db.execute("SELECT turn_seq FROM session_prompts WHERE key=?", (f"{agent_id}|{session_id}",)).fetchone()
+        return int(row["turn_seq"]) if row else 0
 
     def get_session_prompt(self, agent_id: str, session_id: str, max_age_seconds: float = 7 * 86400) -> dict[str, Any] | None:
         if not session_id:
