@@ -9,16 +9,15 @@
 周二 Cursor 又问一遍，
 周三 Codex 把上周修过的 bug 又踩了...
 
-每天在 3 个 AI 编程助手之间切换，
+每天在 多 个 AI 编程助手之间切换，
 最烦的就是每次都要重新解释项目背景 😭
-
-花了 2 个月，我写了个解决方案：Alma
+花了 2 个月，我写了个解决方案：Alma记忆系统
 
 ✨ 核心功能：
 • 一份记忆，所有 AI agent 共享
 • 自动记录每次对话，自动提取关键信息
-• 支持 Claude Code、Cursor、Codex 等
-• 完全本地化，数据存在自己的 GitHub
+• 支持 Claude Code、Cursor、Codex、Deepseek Harness、Openclaw等
+• 完全本地化，记忆数据可存在自己的GitHub仓库
 
 📦 技术栈：
 Python + Neo4j + Git
